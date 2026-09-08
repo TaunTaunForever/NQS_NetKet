@@ -152,11 +152,11 @@ def run_srt_experiment(
     HoneycombPatchViT = vit_model_module.HoneycombPatchViT
     KitaevSiteTypeRelationHoneycombViT = model_module.KitaevSiteTypeRelationHoneycombViT
     build_bipartite_site_type_ids = model_module.build_bipartite_site_type_ids
-    build_extended_kitaev_relation_matrix = model_module.build_extended_kitaev_relation_matrix
+    build_kitaev_relation_matrix = model_module.build_kitaev_relation_matrix
     site_relation_to_patch_relation_expanded = model_module.site_relation_to_patch_relation_expanded
     site_type_ids_to_patch_type_ids = model_module.site_type_ids_to_patch_type_ids
     gated_model_module = None
-    if model_type == "site_type_relation_gated_pool_bond":
+    if model_type == "gated":
         try:
             gated_model_module = importlib.import_module(
                 "vit_site_type_relation_gated_pool_model"
@@ -193,7 +193,7 @@ def run_srt_experiment(
         if patch_size == 1
         else site_type_ids_to_patch_type_ids(site_type_ids, patch_size)
     )
-    site_relation_matrix = build_extended_kitaev_relation_matrix(graph, permutation=perm)
+    site_relation_matrix = build_kitaev_relation_matrix(graph, permutation=perm)
     relation_matrix = (
         site_relation_matrix
         if patch_size == 1
@@ -257,7 +257,7 @@ def run_srt_experiment(
                 learn_phase=learn_phase,
                 permutation=perm,
             )
-        if model_type == "site_type_relation_gated_pool_bond":
+        if model_type == "gated":
             return KitaevSiteTypeRelationGatedPoolViT(
                 embed_dim=embed_dim,
                 num_heads=num_heads,

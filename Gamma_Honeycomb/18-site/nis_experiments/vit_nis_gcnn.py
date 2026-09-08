@@ -1,7 +1,8 @@
-"""Direct, editable Gamma 18-site gated site-relation weighted-NIS experiment."""
+"""Direct, editable Gamma 18-site NetKet-GCNN weighted-NIS experiment."""
 from pathlib import Path
 import os
 import sys
+
 
 # Backend selection must happen before importing the JAX-based implementation.
 NIS_DEVICE = None  # None = automatic; use "gpu" or "cpu" only when needed.
@@ -20,32 +21,29 @@ from run_gamma_nis import NISRunConfig, run_experiment
 
 
 # -------------------- Experiment parameters: edit here --------------------
-# This mirrors vit_nis_site_relation.py. Only the target variant and output
-# directory differ, so it is a directly comparable gated-model experiment.
+# NetKet GCNN architecture. ``gcnn_features`` is the number of group-
+# convolution feature channels; ``gcnn_layers`` is its hidden-layer count.
 CONFIG = NISRunConfig(
     # Geometry and target model
     num_sites=18,
     site_dir=str(SITE_DIR),
-    variant="site_relation_gated",
-    # Default: NetKet VariationalState + NetKet-compatible NIS driver.
-    # Use "explicit_jax" only to opt into the legacy experimental pmap backend.
+    variant="gcnn",
     execution_backend="netket",
-    embed_dim=24,
-    num_heads=2,
-    num_layers=10,
-    mlp_hidden_dim=48,
-    patch_size=1,
+    gcnn_features=18,
+    gcnn_layers=4,
+    # None selects NetKet's trivial representation (all characters +1).
+    # Change only after determining a nontrivial finite-cluster sector.
+    symmetry_character_id=None,
 
-    # Run length and output.
+    # Run length and output
     num_iterations=10000,
     seed=0,
-    diagnostics_dir="results/nis/gamma_18site_site_relation_gated",
+    diagnostics_dir="results/nis/gamma_18site_gcnn",
     resume_target_checkpoint=None,
     resume_proposal_checkpoint=None,
 
-    # NIS sampling. Keep this divisible by the number of visible GPUs when
-    # native sharding is enabled.
-    n_proposals=3*512 ,
+    # NIS sampling
+    n_proposals=3 * 512,
     num_samples=512,
     ess_threshold=0.05,
     always_update_target=True,
@@ -55,16 +53,16 @@ CONFIG = NISRunConfig(
     # Autoregressive proposal training
     proposal_embed_dim=24,
     proposal_num_layers=2,
-    proposal_lr=1.0e-2,
+    proposal_lr=1.0e-3,
     proposal_train_steps=1,
     proposal_train_batch_size=1024,
 
-    # NetKet-style weighted minimum stochastic reconfiguration.
+    # NetKet-style weighted minimum stochastic reconfiguration
     target_update="netket_sr",
-    target_lr=3.0e-2,
-    target_lr_final=1.0e-2,
+    target_lr=1.0e-2,
+    target_lr_final=1.0e-3,
     target_lr_decay_steps=10000,
-    sr_diag_shift=1.0e-4,
+    sr_diag_shift=1.0e-3,
     sr_chunk_size=2048,
     sr_trust_region=5.0e-1,
     sr_momentum=0.8,
@@ -72,12 +70,12 @@ CONFIG = NISRunConfig(
     target_grad_batch_size=2048,
     local_energy_chunk_size=16384,
 
-    # Protect the accepted target state.
+    # Protect the accepted target state
     post_update_energy_guard=True,
     post_update_energy_guard_sigmas=2.0,
     post_update_min_ess_fraction=0.10,
 
-    # 18-site validation and diagnostics.
+    # 18-site validation and diagnostics
     compute_exact_ground_energy=True,
     compute_exact_diagnostics=False,
     heldout_diagnostics_every=50,

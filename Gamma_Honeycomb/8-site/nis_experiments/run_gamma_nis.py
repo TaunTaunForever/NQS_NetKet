@@ -81,6 +81,17 @@ class NISRunConfig:
     num_layers: int = 2
     mlp_hidden_dim: int = 16
     patch_size: int = 1
+    # Selects the gated target's output head without changing any NIS or SR
+    # behavior. Keep ``legacy`` for checkpoint-compatible gated models.
+    gated_output_head_variant: str = "legacy"
+    # GCNN-only architecture controls. ``None`` retains the corresponding
+    # generic values above for backwards-compatible programmatic use.
+    gcnn_features: int | None = None
+    gcnn_layers: int | None = None
+    # ``None`` selects the trivial symmetry representation. Set a valid row
+    # index from the NetKet character table only after identifying a nontrivial
+    # ground-state symmetry sector for the finite cluster.
+    symmetry_character_id: int | None = None
     # The proposal is deliberately independent of the target ansatz.  Keep
     # this explicit here (rather than relying on the model default) so the
     # size-specific launchers can tune it without touching sampler code.
@@ -237,18 +248,95 @@ def restore_checkpoint(template, checkpoint_path: str | None, *, label: str):
     return serialization.from_bytes(template, path.read_bytes())
 
 
+def _inverse_permutation_array(element, n_sites: int) -> np.ndarray:
+    """Return the input-indexing permutation used by a NetKet group element."""
+    permutation = getattr(element, "inverse_permutation_array", None)
+    if permutation is None:
+        permutation = getattr(element, "permutation_array", None)
+    if permutation is None:
+        # Older/custom group elements may only expose element-wise lookup.
+        permutation = [element(index) for index in range(n_sites)]
+    return np.asarray(permutation, dtype=np.int32)
+
+
 def _symmetry_permutations(group, n_sites: int):
-    """Convert NetKet point-group elements to immutable input permutations."""
-    permutations = []
-    for element in group:
-        permutation = getattr(element, "inverse_permutation_array", None)
-        if permutation is None:
-            permutation = getattr(element, "permutation_array", None)
-        if permutation is None:
-            # Older/custom group elements may only expose element-wise lookup.
-            permutation = [element(index) for index in range(n_sites)]
-        permutations.append(tuple(map(int, jnp.asarray(permutation))))
-    return tuple(permutations)
+    """Convert NetKet group elements to immutable input permutations."""
+    return tuple(
+        tuple(map(int, _inverse_permutation_array(element, n_sites)))
+        for element in group
+    )
+
+
+def gamma_site_permutation_symmetry_group(graph, symmetry_group):
+    """Return the subgroup that preserves Gamma bond colours as site permutations.
+
+    NetKet's graph automorphisms are geometric. A bare site-permutation model
+    may enforce only operations that retain every X/Y/Z bond colour, because
+    colour-changing operations require a simultaneous spin-basis rotation that
+    the current Ising-basis ansatz does not represent. The retained operations
+    form a subgroup and are therefore safe for GCNN and ``SymmExpSum``.
+    """
+    n_sites = int(graph.n_nodes)
+    edge_colours = {
+        tuple(sorted((int(i), int(j)))): int(colour)
+        for i, j, colour in graph.edges(return_color=True)
+    }
+    valid_elements = []
+    valid_permutations = []
+    for element in symmetry_group:
+        permutation = _inverse_permutation_array(element, n_sites)
+        preserves_colours = all(
+            edge_colours.get(
+                tuple(sorted((int(permutation[i]), int(permutation[j]))))
+            )
+            == int(colour)
+            for i, j, colour in graph.edges(return_color=True)
+        )
+        if preserves_colours:
+            valid_elements.append(element)
+            valid_permutations.append(permutation)
+
+    if not valid_elements:
+        raise ValueError(
+            "The graph has no bond-colour-preserving site permutations for a "
+            "Gamma symmetry-enforced target."
+        )
+    if len(valid_elements) == len(symmetry_group):
+        return symmetry_group
+
+    # Rebuild the colour-preserving subgroup as concrete permutations. Access
+    # its product table once so a malformed (non-closed) set fails immediately
+    # instead of during a later JIT trace.
+    from netket.utils.group import Permutation, PermutationGroup
+
+    subgroup = PermutationGroup(
+        [
+            Permutation(inverse_permutation_array=permutation)
+            for permutation in valid_permutations
+        ],
+        n_sites,
+    )
+    try:
+        _ = subgroup.product_table
+    except (KeyError, RuntimeError) as error:
+        raise ValueError(
+            "Bond-colour-preserving graph operations did not form a closed "
+            "site-permutation subgroup."
+        ) from error
+    return subgroup
+
+
+def _symmetry_characters(group, character_id: int | None):
+    """Return one requested NetKet character row after validating its index."""
+    if character_id is None:
+        return None
+    character_table = np.asarray(group.character_table())
+    if character_id < 0 or character_id >= character_table.shape[0]:
+        raise ValueError(
+            f"symmetry_character_id={character_id} is outside the available "
+            f"range [0, {character_table.shape[0] - 1}]."
+        )
+    return character_table[character_id]
 
 
 def _load_gated_relation_module(site_dir: Path):
@@ -259,6 +347,33 @@ def _load_gated_relation_module(site_dir: Path):
     the 8-site directory deliberately does not need to provide it.
     """
     module_name = "vit_site_type_relation_gated_pool_model"
+    module_path = str(site_dir.resolve())
+    fallback_model_path = str((site_dir.parent / "18-site").resolve())
+    previous_module = sys.modules.pop(module_name, None)
+
+    sys.path.insert(0, module_path)
+    try:
+        try:
+            return importlib.import_module(module_name)
+        except ModuleNotFoundError as error:
+            if error.name != module_name:
+                raise
+            sys.path.insert(0, fallback_model_path)
+            try:
+                return importlib.import_module(module_name)
+            finally:
+                if sys.path and sys.path[0] == fallback_model_path:
+                    sys.path.pop(0)
+    finally:
+        if sys.path and sys.path[0] == module_path:
+            sys.path.pop(0)
+        if previous_module is not None and module_name not in sys.modules:
+            sys.modules[module_name] = previous_module
+
+
+def _load_gated_jastrow_module(site_dir: Path):
+    """Load the optional gated-plus-Jastrow target for a site directory."""
+    module_name = "vit_gated_jastrow_model"
     module_path = str(site_dir.resolve())
     fallback_model_path = str((site_dir.parent / "18-site").resolve())
     previous_module = sys.modules.pop(module_name, None)
@@ -297,17 +412,68 @@ def build_target_model(config: NISRunConfig, graph, symmetry_group):
     _, site_vit_model, relation_module = _load_site_modules(site_dir)
     if config.variant == "plain":
         return site_vit_model.HoneycombPatchViT(**common)
-    if config.variant in {"site_relation", "site_relation_gated"}:
+    if config.variant == "gcnn":
+        site_symmetry_group = gamma_site_permutation_symmetry_group(
+            graph, symmetry_group
+        )
+        return nk.models.GCNN(
+            symmetries=site_symmetry_group,
+            layers=(
+                config.num_layers
+                if config.gcnn_layers is None
+                else config.gcnn_layers
+            ),
+            features=(
+                config.embed_dim
+                if config.gcnn_features is None
+                else config.gcnn_features
+            ),
+            characters=_symmetry_characters(
+                site_symmetry_group, config.symmetry_character_id
+            ),
+            param_dtype=jnp.float64,
+            complex_output=True,
+        )
+    if config.variant in {"site_relation", "gated", "gated_jastrow", "gated_projected"}:
         permutation = tuple(range(graph.n_nodes))
         site_types = relation_module.build_bipartite_site_type_ids(graph, permutation=permutation)
-        relations = relation_module.build_extended_kitaev_relation_matrix(graph, permutation=permutation)
+        relations = relation_module.build_kitaev_relation_matrix(
+            graph, permutation=permutation
+        )
         if config.patch_size != 1:
             site_types = relation_module.site_type_ids_to_patch_type_ids(site_types, config.patch_size)
             relations = relation_module.site_relation_to_patch_relation_expanded(relations, config.patch_size)
-        if config.variant == "site_relation_gated":
+        if config.variant == "gated":
             gated_module = _load_gated_relation_module(site_dir)
             return gated_module.KitaevSiteTypeRelationGatedPoolViT(
+                **common,
+                relation_matrix=relations,
+                site_type_ids=site_types,
+                output_head_variant=config.gated_output_head_variant,
+            )
+        if config.variant == "gated_jastrow":
+            gated_jastrow_module = _load_gated_jastrow_module(site_dir)
+            return gated_jastrow_module.GatedJastrowViT(
                 **common, relation_matrix=relations, site_type_ids=site_types
+            )
+        if config.variant == "gated_projected":
+            gated_module = _load_gated_relation_module(site_dir)
+            bare_gated_model = gated_module.KitaevSiteTypeRelationGatedPoolViT(
+                **common,
+                relation_matrix=relations,
+                site_type_ids=site_types,
+                output_head_variant=config.gated_output_head_variant,
+            )
+            site_symmetry_group = gamma_site_permutation_symmetry_group(
+                graph, symmetry_group
+            )
+            # Validate a requested nontrivial sector before Flax initialises
+            # the symmetry-sum wrapper.
+            _symmetry_characters(site_symmetry_group, config.symmetry_character_id)
+            return nk.nn.blocks.SymmExpSum(
+                module=bare_gated_model,
+                symm_group=site_symmetry_group,
+                character_id=config.symmetry_character_id,
             )
         return relation_module.KitaevSiteTypeRelationHoneycombViT(
             **common, relation_matrix=relations, site_type_ids=site_types
@@ -316,7 +482,7 @@ def build_target_model(config: NISRunConfig, graph, symmetry_group):
     if site_dir != SITE_DIR:
         raise ValueError(
             "The reusable 18-site NIS launcher currently supports the plain "
-            "and site-relation (including gated site-relation) target variants."
+            "and relation-aware, GCNN, and symmetry-projected gated target variants."
         )
     common["symmetries"] = symmetries
     if config.variant == "inputproj":
@@ -1287,7 +1453,16 @@ def main(default_variant: str = "site_relation"):
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--variant",
-        choices=("plain", "site_relation", "site_relation_gated", "inputproj", "symmproj"),
+        choices=(
+            "plain",
+            "site_relation",
+            "gated",
+            "gated_jastrow",
+            "gcnn",
+            "gated_projected",
+            "inputproj",
+            "symmproj",
+        ),
         default=default_variant,
     )
     parser.add_argument("--n-proposals", type=int, default=4096)

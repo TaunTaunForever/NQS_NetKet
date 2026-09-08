@@ -62,6 +62,6 @@ run_srt_experiment(
     experimental_on_the_fly=os.environ.get("GAMMA_EXPERIMENTAL_ON_THE_FLY", "true").lower() in {"1", "true", "yes", "on"},
     sampler_name=os.environ.get("GAMMA_SAMPLER", "local"),
     sampler_name_refine=os.environ.get("GAMMA_SAMPLER_REFINE", "pt_local"),
-    model_type=os.environ.get("GAMMA_MODEL_TYPE", "site_type_relation_gated_pool_bond"),
+    model_type=os.environ.get("GAMMA_MODEL_TYPE", "gated"),
     run_tag=os.environ.get("GAMMA_RUN_TAG"),
 )

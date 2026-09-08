@@ -11,5 +11,5 @@ from pathlib import Path
 
 
 THIS_DIR = Path(__file__).resolve().parent
-os.environ.setdefault("GAMMA_MODEL_TYPE", "site_type_relation_gated_pool_bond")
+os.environ.setdefault("GAMMA_MODEL_TYPE", "gated")
 runpy.run_path(str(THIS_DIR / "vit_srt.py"), run_name="__main__")

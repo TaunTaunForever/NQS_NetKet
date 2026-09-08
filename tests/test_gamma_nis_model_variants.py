@@ -6,14 +6,21 @@ from pathlib import Path
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
+from flax.core import freeze, unfreeze
 
 
 _NIS_DIR = Path(__file__).resolve().parents[1] / "Gamma_Honeycomb" / "8-site" / "nis_experiments"
 if str(_NIS_DIR) not in sys.path:
     sys.path.insert(0, str(_NIS_DIR))
 
-from run_gamma_nis import NISRunConfig, build_target_model
+from run_gamma_nis import (
+    NISRunConfig,
+    build_hamiltonian,
+    build_target_model,
+    gamma_site_permutation_symmetry_group,
+)
 from hamiltonian import gamma_hamiltonian
 
 
@@ -35,3 +42,131 @@ def test_every_gamma_nis_target_variant_initializes_and_evaluates(variant):
 
     assert log_psi.shape == (2,)
     assert jnp.all(jnp.isfinite(log_psi))
+
+
+def test_18site_gated_target_initializes_with_seven_relation_classes():
+    site_dir = Path(__file__).resolve().parents[1] / "Gamma_Honeycomb" / "18-site"
+    config = NISRunConfig(
+        num_sites=18,
+        site_dir=str(site_dir),
+        variant="gated",
+        embed_dim=4,
+        num_heads=2,
+        num_layers=1,
+        mlp_hidden_dim=8,
+        patch_size=1,
+    )
+    graph, symmetry_group, _hilbert, _hamiltonian = build_hamiltonian(config)
+    model = build_target_model(config, graph, symmetry_group)
+    sigma = jnp.ones((2, graph.n_nodes), dtype=jnp.float64)
+    variables = model.init(jax.random.PRNGKey(1), sigma)
+    log_psi = model.apply(variables, sigma)
+
+    parameter_shapes = [leaf.shape for leaf in jax.tree.leaves(variables["params"])]
+    assert (2, 7) in parameter_shapes
+    assert (2, 7, 2) in parameter_shapes
+    assert log_psi.shape == (2,)
+    assert jnp.all(jnp.isfinite(log_psi))
+
+
+def test_18site_gated_jastrow_target_adds_the_expected_pair_residual():
+    site_dir = Path(__file__).resolve().parents[1] / "Gamma_Honeycomb" / "18-site"
+    config = NISRunConfig(
+        num_sites=18,
+        site_dir=str(site_dir),
+        variant="gated_jastrow",
+        embed_dim=4,
+        num_heads=2,
+        num_layers=1,
+        mlp_hidden_dim=8,
+        patch_size=1,
+    )
+    graph, symmetry_group, _hilbert, _hamiltonian = build_hamiltonian(config)
+    model = build_target_model(config, graph, symmetry_group)
+    sigma = jnp.ones((2, graph.n_nodes), dtype=jnp.float64)
+    variables = model.init(jax.random.PRNGKey(2), sigma)
+    log_psi = model.apply(variables, sigma)
+
+    parameters = unfreeze(variables["params"])
+    assert parameters["jastrow_real"].shape == (6,)
+    assert parameters["jastrow_imag"].shape == (6,)
+    assert np.allclose(parameters["jastrow_real"], 0.0)
+    assert np.allclose(parameters["jastrow_imag"], 0.0)
+
+    parameters["jastrow_real"] = jnp.ones((6,), dtype=jnp.float64)
+    shifted_log_psi = model.apply({"params": freeze(parameters)}, sigma)
+    expected_pair_count = graph.n_nodes * (graph.n_nodes - 1) / 2
+    assert jnp.allclose(shifted_log_psi - log_psi, expected_pair_count)
+
+
+def test_separated_gated_output_head_keeps_amplitude_and_phase_independent():
+    site_dir = Path(__file__).resolve().parents[1] / "Gamma_Honeycomb" / "18-site"
+    config = NISRunConfig(
+        num_sites=18,
+        site_dir=str(site_dir),
+        variant="gated",
+        embed_dim=4,
+        num_heads=2,
+        num_layers=1,
+        mlp_hidden_dim=8,
+        patch_size=1,
+        gated_output_head_variant="separated_amplitude_phase",
+    )
+    graph, symmetry_group, _hilbert, _hamiltonian = build_hamiltonian(config)
+    model = build_target_model(config, graph, symmetry_group)
+    sigma = jnp.where(jnp.arange(graph.n_nodes) % 2 == 0, 1.0, -1.0)[None, :]
+    variables = model.init(jax.random.PRNGKey(4), sigma)
+    log_psi = model.apply(variables, sigma)
+
+    parameters = unfreeze(variables["params"])
+    head_parameters = parameters["SeparatedAmplitudePhaseAttentionPooledOutputHead"]
+    assert all(
+        not jnp.issubdtype(leaf.dtype, jnp.complexfloating)
+        for leaf in jax.tree.leaves(parameters)
+    )
+    assert head_parameters["phase_output"]["kernel"].shape == (4, 1)
+
+    phase_changed = unfreeze(variables["params"])
+    phase_changed["SeparatedAmplitudePhaseAttentionPooledOutputHead"]["phase_output"][
+        "kernel"
+    ] = jnp.ones((4, 1), dtype=jnp.float64)
+    phase_log_psi = model.apply({"params": freeze(phase_changed)}, sigma)
+    assert jnp.allclose(jnp.real(phase_log_psi), jnp.real(log_psi))
+    assert not jnp.allclose(jnp.imag(phase_log_psi), jnp.imag(log_psi))
+
+    amplitude_changed = unfreeze(variables["params"])
+    amplitude_changed["SeparatedAmplitudePhaseAttentionPooledOutputHead"]["amplitude_dense"][
+        "kernel"
+    ] = jnp.zeros((4, 4), dtype=jnp.float64)
+    amplitude_log_psi = model.apply({"params": freeze(amplitude_changed)}, sigma)
+    assert not jnp.allclose(jnp.real(amplitude_log_psi), jnp.real(log_psi))
+    assert jnp.allclose(jnp.imag(amplitude_log_psi), jnp.imag(log_psi))
+
+
+@pytest.mark.parametrize("variant", ("gcnn", "gated_projected"))
+def test_18site_symmetry_enforced_targets_are_invariant(variant):
+    site_dir = Path(__file__).resolve().parents[1] / "Gamma_Honeycomb" / "18-site"
+    config = NISRunConfig(
+        num_sites=18,
+        site_dir=str(site_dir),
+        variant=variant,
+        embed_dim=4,
+        num_heads=2,
+        num_layers=1,
+        mlp_hidden_dim=8,
+        patch_size=1,
+    )
+    graph, symmetry_group, _hilbert, _hamiltonian = build_hamiltonian(config)
+    model = build_target_model(config, graph, symmetry_group)
+    sigma = jnp.where(jnp.arange(graph.n_nodes) % 2 == 0, 1.0, -1.0)[None, :]
+    variables = model.init(jax.random.PRNGKey(3), sigma)
+    log_psi = model.apply(variables, sigma)
+
+    site_group = gamma_site_permutation_symmetry_group(graph, symmetry_group)
+    transformed_sigma = sigma[:, np.asarray(site_group.to_array()[1], dtype=np.int32)]
+    transformed_log_psi = model.apply(variables, transformed_sigma)
+
+    assert len(site_group) == len(symmetry_group)
+    assert log_psi.shape == (1,)
+    assert jnp.all(jnp.isfinite(log_psi))
+    assert jnp.allclose(log_psi, transformed_log_psi, rtol=1.0e-11, atol=1.0e-11)

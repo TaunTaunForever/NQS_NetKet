@@ -11,7 +11,7 @@ from flax.linen.initializers import normal
 from vit_model import MLP, log_cosh
 from vit_site_type_relation_model import (
     build_bipartite_site_type_ids,
-    build_extended_kitaev_relation_matrix,
+    build_kitaev_relation_matrix,
     site_relation_to_patch_relation_expanded,
     site_type_ids_to_patch_type_ids,
 )
@@ -83,6 +83,76 @@ class AttentionPooledOutputHead(nn.Module):
 
         out = out_real + 1j * out_imag
         return jnp.sum(log_cosh(out), axis=-1)
+
+
+class SeparatedAmplitudePhaseAttentionPooledOutputHead(nn.Module):
+    """Attention-pooled head with independently parameterised amplitude and phase.
+
+    All trainable leaves are real. The amplitude branch only produces the real
+    contribution ``sum(log_cosh(a))`` and the phase branch only produces the
+    imaginary contribution. In particular, ``log_cosh`` never receives a
+    complex argument in this head.
+    """
+
+    d_model: int
+    data_type: jnp.dtype = jnp.float64
+    zero_imag_branch: bool = False
+
+    @nn.compact
+    def __call__(self, x):
+        h = AttentionPooling(
+            embed_dim=self.d_model,
+            data_type=self.data_type,
+            name="AttentionPooling",
+        )(x)
+        h = nn.LayerNorm(
+            dtype=self.data_type,
+            param_dtype=self.data_type,
+            name="out_layer_norm",
+        )(h)
+
+        # This branch is entirely real and therefore controls only Re(log ψ).
+        amplitude = nn.Dense(
+            self.d_model,
+            dtype=self.data_type,
+            param_dtype=self.data_type,
+            name="amplitude_dense",
+        )(h)
+        amplitude = nn.LayerNorm(
+            dtype=self.data_type,
+            param_dtype=self.data_type,
+            name="amplitude_layer_norm",
+        )(amplitude)
+        amplitude = jnp.real(amplitude)
+        log_amplitude = jnp.sum(log_cosh(amplitude), axis=-1)
+
+        # This independent real branch controls only Im(log ψ). A small final
+        # projection keeps the initial phase close to zero without bounding it.
+        phase_features = nn.Dense(
+            self.d_model,
+            dtype=self.data_type,
+            param_dtype=self.data_type,
+            name="phase_dense",
+        )(h)
+        phase_features = nn.LayerNorm(
+            dtype=self.data_type,
+            param_dtype=self.data_type,
+            name="phase_layer_norm",
+        )(phase_features)
+        phase_features = jax.nn.gelu(phase_features)
+        phase = nn.Dense(
+            1,
+            dtype=self.data_type,
+            param_dtype=self.data_type,
+            kernel_init=normal(stddev=1.0e-3),
+            bias_init=nn.initializers.zeros,
+            name="phase_output",
+        )(phase_features)[..., 0]
+        phase = jnp.real(phase)
+        if self.zero_imag_branch:
+            phase = jnp.zeros_like(phase)
+
+        return log_amplitude + 1j * phase
 
 
 class RelationAwareSelfAttention(nn.Module):
@@ -212,6 +282,9 @@ class KitaevSiteTypeRelationGatedPoolViT(nn.Module):
     relation_matrix: Tuple[Tuple[int, ...], ...]
     site_type_ids: Tuple[int, ...]
     zero_imag_branch: bool = False
+    # Keep the checkpoint-compatible complex-log-cosh head as the default.
+    # The separated head is opt-in because it has a different parameter tree.
+    output_head_variant: str = "legacy"
 
     data_type: jnp.dtype = jnp.float64
     permutation: Optional[Tuple[int, ...]] = None
@@ -290,12 +363,25 @@ class KitaevSiteTypeRelationGatedPoolViT(nn.Module):
                 name=f"GatedSiteTypeRelationTransformerBlock_{layer}",
             )(x)
 
-        log_psi = AttentionPooledOutputHead(
-            d_model=self.embed_dim,
-            data_type=self.data_type,
-            zero_imag_branch=self.zero_imag_branch,
-            name="AttentionPooledOutputHead",
-        )(x)
+        if self.output_head_variant == "legacy":
+            log_psi = AttentionPooledOutputHead(
+                d_model=self.embed_dim,
+                data_type=self.data_type,
+                zero_imag_branch=self.zero_imag_branch,
+                name="AttentionPooledOutputHead",
+            )(x)
+        elif self.output_head_variant == "separated_amplitude_phase":
+            log_psi = SeparatedAmplitudePhaseAttentionPooledOutputHead(
+                d_model=self.embed_dim,
+                data_type=self.data_type,
+                zero_imag_branch=self.zero_imag_branch,
+                name="SeparatedAmplitudePhaseAttentionPooledOutputHead",
+            )(x)
+        else:
+            raise ValueError(
+                "output_head_variant must be 'legacy' or "
+                f"'separated_amplitude_phase', got {self.output_head_variant!r}."
+            )
 
         if self.learn_phase:
             return log_psi
@@ -305,11 +391,12 @@ class KitaevSiteTypeRelationGatedPoolViT(nn.Module):
 __all__ = [
     "AttentionPooling",
     "AttentionPooledOutputHead",
+    "SeparatedAmplitudePhaseAttentionPooledOutputHead",
     "GatedSiteTypeRelationTransformerBlock",
     "KitaevSiteTypeRelationGatedPoolViT",
     "RelationAwareSelfAttention",
     "build_bipartite_site_type_ids",
-    "build_extended_kitaev_relation_matrix",
+    "build_kitaev_relation_matrix",
     "site_relation_to_patch_relation_expanded",
     "site_type_ids_to_patch_type_ids",
 ]

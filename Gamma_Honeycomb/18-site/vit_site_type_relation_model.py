@@ -81,9 +81,9 @@ def _all_pairs_shortest_path_distances(adjacency):
     return dist
 
 
-def build_extended_kitaev_relation_matrix(graph, permutation=None, color_to_relation=None):
+def build_kitaev_relation_matrix(graph, permutation=None, color_to_relation=None):
     """
-    Build a richer relation matrix than the original bond-aware model.
+    Build the compact relation matrix used by the current gated model.
 
     Relation ids:
       0 = self
@@ -92,8 +92,11 @@ def build_extended_kitaev_relation_matrix(graph, permutation=None, color_to_rela
       3 = z-colored nearest-neighbor bond
       4 = graph-distance-2 relation
       5 = graph-distance-3 relation
-      6 = farther same-sublattice relation
-      7 = farther opposite-sublattice relation
+
+      6 = generic farther-site relation (all graph distances greater than 3)
+
+    Every pair remains visible to attention.  The final class is deliberately
+    generic: it does not split distant pairs by sublattice.
     """
     adjacency, edge_color = _adjacency_and_edge_color(graph)
     n_sites = graph.n_nodes
@@ -106,8 +109,7 @@ def build_extended_kitaev_relation_matrix(graph, permutation=None, color_to_rela
             2: 3,
         }
 
-    site_types = np.asarray(build_bipartite_site_type_ids(graph), dtype=np.int32)
-    relation = np.full((n_sites, n_sites), 7, dtype=np.int32)
+    relation = np.full((n_sites, n_sites), 6, dtype=np.int32)
     np.fill_diagonal(relation, 0)
 
     for i in range(n_sites):
@@ -124,7 +126,7 @@ def build_extended_kitaev_relation_matrix(graph, permutation=None, color_to_rela
             elif distance == 3:
                 relation[i, j] = 5
             else:
-                relation[i, j] = 6 if int(site_types[i]) == int(site_types[j]) else 7
+                relation[i, j] = 6
 
     if permutation is not None:
         perm = np.asarray(permutation, dtype=np.int32)
@@ -135,10 +137,13 @@ def build_extended_kitaev_relation_matrix(graph, permutation=None, color_to_rela
 
 def site_relation_to_patch_relation_expanded(site_relation, patch_size):
     """
-    Convert a site-level extended relation matrix into a patch-level matrix.
+    Convert a site-level relation matrix into a patch-level matrix.
 
     For mixed pairs inside a patch-patch block, prefer the most local relation:
-      x/y/z bond > distance-2 > distance-3 > far same/opposite-sublattice
+      x/y/z bond > distance-2 > distance-3 > far relation.
+
+    The compact relation matrix has ids 0..6, with id 6 representing every
+    pair farther apart than graph distance three.
     """
     site_relation = np.asarray(site_relation, dtype=np.int32)
     n_sites = site_relation.shape[0]
@@ -149,10 +154,10 @@ def site_relation_to_patch_relation_expanded(site_relation, patch_size):
         )
 
     n_patches = n_sites // patch_size
-    patch_relation = np.full((n_patches, n_patches), 7, dtype=np.int32)
+    patch_relation = np.full((n_patches, n_patches), 6, dtype=np.int32)
     np.fill_diagonal(patch_relation, 0)
 
-    priority = {1: 0, 2: 1, 3: 2, 4: 3, 5: 4, 6: 5, 7: 6, 0: 7}
+    priority = {1: 0, 2: 1, 3: 2, 4: 3, 5: 4, 6: 5, 0: 6}
 
     for a in range(n_patches):
         sites_a = range(a * patch_size, (a + 1) * patch_size)
@@ -202,7 +207,7 @@ class KitaevSiteTypeRelationHoneycombViT(nn.Module):
     """
     Honeycomb ViT with:
       - fixed site-type embeddings
-      - expanded relation classes in bond-aware attention
+      - compact site relations in bond-aware attention
     """
     embed_dim: int
     num_heads: int
