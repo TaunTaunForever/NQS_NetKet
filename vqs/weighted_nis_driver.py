@@ -32,6 +32,7 @@ class WeightedNISVMC(AbstractVariationalDriver):
     proposal_train_batch_size: int | None = struct.field(
         pytree_node=False, serialize=False
     )
+    proposal_train_ess_floor: float = struct.field(pytree_node=False, serialize=False)
     always_update_target: bool = struct.field(pytree_node=False, serialize=False)
     ess_threshold: float = struct.field(pytree_node=False, serialize=False)
     proposal_update_interval: int = struct.field(pytree_node=False, serialize=False)
@@ -44,6 +45,9 @@ class WeightedNISVMC(AbstractVariationalDriver):
     _proposal_optimizer_state: Any = struct.field(pytree_node=True, serialize=False)
     _proposal_loss: Any = struct.field(pytree_node=True, serialize=False)
     _proposal_updated: bool = struct.field(pytree_node=False, serialize=False)
+    _proposal_training_info: dict[str, float] = struct.field(
+        pytree_node=False, serialize=False
+    )
     _target_updated: bool = struct.field(pytree_node=False, serialize=False)
     _heldout_diagnostics: dict[str, float | None] = struct.field(
         pytree_node=False, serialize=False
@@ -58,6 +62,7 @@ class WeightedNISVMC(AbstractVariationalDriver):
         proposal_optimizer=None,
         proposal_train_steps: int = 1,
         proposal_train_batch_size: int | None = None,
+        proposal_train_ess_floor: float = 0.0,
         always_update_target: bool = True,
         ess_threshold: float = 0.0,
         preconditioner=None,
@@ -73,6 +78,9 @@ class WeightedNISVMC(AbstractVariationalDriver):
         self.proposal_optimizer = proposal_optimizer
         self.proposal_train_steps = int(proposal_train_steps)
         self.proposal_train_batch_size = proposal_train_batch_size
+        self.proposal_train_ess_floor = float(proposal_train_ess_floor)
+        if not 0.0 <= self.proposal_train_ess_floor <= 1.0:
+            raise ValueError("proposal_train_ess_floor must be between zero and one")
         self.always_update_target = bool(always_update_target)
         self.ess_threshold = float(ess_threshold)
         if self.ess_threshold < 0.0 or self.ess_threshold > 1.0:
@@ -95,6 +103,7 @@ class WeightedNISVMC(AbstractVariationalDriver):
         )
         self._proposal_loss = None
         self._proposal_updated = False
+        self._proposal_training_info: dict[str, float] = {}
         self._target_updated = False
         self._heldout_diagnostics: dict[str, float | None] = {}
 
@@ -119,6 +128,11 @@ class WeightedNISVMC(AbstractVariationalDriver):
     def proposal_updated(self):
         """Whether the latest iteration fitted the proposal model."""
         return self._proposal_updated
+
+    @property
+    def proposal_training_info(self):
+        """Low-cost diagnostics for the latest proposal MLE update."""
+        return dict(self._proposal_training_info)
 
     @property
     def heldout_diagnostics(self):
@@ -158,13 +172,16 @@ class WeightedNISVMC(AbstractVariationalDriver):
             )
         )
         self._proposal_loss = None
+        self._proposal_training_info = {}
         if self._proposal_updated:
             _, self._proposal_optimizer_state, self._proposal_loss = self.state.train_proposal(
                 self.proposal_optimizer,
                 self._proposal_optimizer_state,
                 n_steps=self.proposal_train_steps,
                 batch_size=self.proposal_train_batch_size,
+                ess_floor=self.proposal_train_ess_floor,
             )
+            self._proposal_training_info = self.state.last_proposal_training_info
         if not self._target_updated:
             gradient = jax.tree_util.tree_map(jnp.zeros_like, gradient)
         gradient = self.preconditioner(self.state, gradient, self.step_count)

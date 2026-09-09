@@ -172,6 +172,10 @@ class NISRunConfig:
     proposal_lr: float = 3.0e-3
     proposal_train_steps: int = 4
     proposal_train_batch_size: int = 512
+    # Proposal-only low-ESS safeguard. Below this ESS fraction, the weighted
+    # proposal-MLE objective is mixed with a uniform distribution. It adds no
+    # proposal draw or model evaluation and never changes target NIS/SR weights.
+    proposal_train_ess_floor: float = 0.05
     # Proposal MLE can be slowed or frozen after it has reached good coverage.
     # ``None`` preserves continual updates; zero freezes immediately.
     proposal_update_interval: int = 1
@@ -983,6 +987,7 @@ def run_netket_experiment(config: NISRunConfig):
         proposal_optimizer=optax.adam(config.proposal_lr),
         proposal_train_steps=config.proposal_train_steps,
         proposal_train_batch_size=config.proposal_train_batch_size,
+        proposal_train_ess_floor=config.proposal_train_ess_floor,
         always_update_target=config.always_update_target,
         ess_threshold=config.ess_threshold,
         preconditioner=target_preconditioner,
@@ -1142,6 +1147,14 @@ def run_netket_experiment(config: NISRunConfig):
             "native_sharding": state.uses_native_sharding,
             "number_of_jax_devices": jax.device_count(),
         })
+        proposal_training_info = driver.proposal_training_info
+        if proposal_training_info:
+            metrics.update(
+                {
+                    f"proposal_training_{key}": value
+                    for key, value in proposal_training_info.items()
+                }
+            )
         if post_update_guard is not None:
             metrics.update(post_update_guard)
         sr_info = getattr(driver.preconditioner, "last_info", None)

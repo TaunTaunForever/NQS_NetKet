@@ -8,6 +8,7 @@ from optim.weighted_sr import WeightedMinSR, WeightedSR
 from samplers.neural_importance_sampling import NeuralImportanceSampler
 from samplers.proposal_wrappers import AutoregressiveProposalWrapper
 from vqs import WeightedNISState, WeightedNISVMC
+from vqs.weighted_nis_state import proposal_training_weights
 
 
 class _Target(nn.Module):
@@ -52,6 +53,32 @@ def _make_state(seed=0):
         chunk_size=8,
         seed=seed,
     )
+
+
+def test_proposal_training_weights_temper_only_low_ess_pools():
+    """The proposal safeguard preserves normal pools and broadens collapsed ones."""
+    collapsed = jnp.array([1.0, 0.0, 0.0, 0.0])
+    tempered, mixture, tempered_ess_fraction = proposal_training_weights(
+        collapsed,
+        ess_fraction=0.25,
+        ess_floor=0.50,
+        n_proposals=4,
+    )
+
+    assert mixture == 0.5
+    assert jnp.allclose(tempered, jnp.array([0.625, 0.125, 0.125, 0.125]))
+    assert jnp.allclose(jnp.sum(tempered), 1.0)
+    assert tempered_ess_fraction > 0.5
+
+    unchanged, mixture, unchanged_ess_fraction = proposal_training_weights(
+        jnp.full((4,), 0.25),
+        ess_fraction=1.0,
+        ess_floor=0.50,
+        n_proposals=4,
+    )
+    assert mixture == 0.0
+    assert jnp.allclose(unchanged, 0.25)
+    assert unchanged_ess_fraction == 1.0
 
 
 def test_weighted_nis_state_returns_netket_stats_and_parameter_tree_gradient():
@@ -121,11 +148,15 @@ def test_weighted_nis_driver_updates_target_and_proposal():
         proposal_optimizer=optax.sgd(learning_rate=1.0e-2),
         proposal_train_steps=1,
         proposal_train_batch_size=8,
+        proposal_train_ess_floor=1.0,
     )
     driver.advance(1)
 
     assert isinstance(driver.energy, nk.stats.Stats)
     assert driver._proposal_loss is not None
+    assert driver.proposal_training_info["TrainingESSFraction"] >= (
+        driver.proposal_training_info["RawESSFraction"]
+    )
     assert any(
         not jnp.allclose(old, new)
         for old, new in zip(jax.tree.leaves(before), jax.tree.leaves(state.proposal_parameters))

@@ -65,6 +65,7 @@ def test_18site_gated_target_initializes_with_seven_relation_classes():
     parameter_shapes = [leaf.shape for leaf in jax.tree.leaves(variables["params"])]
     assert (2, 7) in parameter_shapes
     assert (2, 7, 2) in parameter_shapes
+    assert "pos_emb" not in variables["params"]
     assert log_psi.shape == (2,)
     assert jnp.all(jnp.isfinite(log_psi))
 
@@ -138,6 +139,52 @@ def test_separated_gated_output_head_keeps_amplitude_and_phase_independent():
     amplitude_changed["SeparatedAmplitudePhaseAttentionPooledOutputHead"]["amplitude_dense"][
         "kernel"
     ] = jnp.zeros((4, 4), dtype=jnp.float64)
+    amplitude_log_psi = model.apply({"params": freeze(amplitude_changed)}, sigma)
+    assert not jnp.allclose(jnp.real(amplitude_log_psi), jnp.real(log_psi))
+    assert jnp.allclose(jnp.imag(amplitude_log_psi), jnp.imag(log_psi))
+
+
+def test_real_amplitude_phase_mlp_head_keeps_amplitude_and_phase_independent():
+    """The active head is two independent real scalar MLPs."""
+    site_dir = Path(__file__).resolve().parents[1] / "Gamma_Honeycomb" / "18-site"
+    config = NISRunConfig(
+        num_sites=18,
+        site_dir=str(site_dir),
+        variant="gated",
+        embed_dim=4,
+        num_heads=2,
+        num_layers=1,
+        mlp_hidden_dim=8,
+        patch_size=1,
+        gated_output_head_variant="real_amplitude_phase_mlp",
+    )
+    graph, symmetry_group, _hilbert, _hamiltonian = build_hamiltonian(config)
+    model = build_target_model(config, graph, symmetry_group)
+    sigma = jnp.where(jnp.arange(graph.n_nodes) % 2 == 0, 1.0, -1.0)[None, :]
+    variables = model.init(jax.random.PRNGKey(42), sigma)
+    log_psi = model.apply(variables, sigma)
+
+    parameters = unfreeze(variables["params"])
+    head_parameters = parameters["RealAmplitudePhaseMLPOutputHead"]
+    assert head_parameters["amplitude_output"]["kernel"].shape == (4, 1)
+    assert head_parameters["phase_output"]["kernel"].shape == (4, 1)
+    assert all(
+        not jnp.issubdtype(leaf.dtype, jnp.complexfloating)
+        for leaf in jax.tree.leaves(parameters)
+    )
+
+    phase_changed = unfreeze(variables["params"])
+    phase_changed["RealAmplitudePhaseMLPOutputHead"]["phase_output"][
+        "kernel"
+    ] = jnp.ones((4, 1), dtype=jnp.float64)
+    phase_log_psi = model.apply({"params": freeze(phase_changed)}, sigma)
+    assert jnp.allclose(jnp.real(phase_log_psi), jnp.real(log_psi))
+    assert not jnp.allclose(jnp.imag(phase_log_psi), jnp.imag(log_psi))
+
+    amplitude_changed = unfreeze(variables["params"])
+    amplitude_changed["RealAmplitudePhaseMLPOutputHead"]["amplitude_output"][
+        "kernel"
+    ] = jnp.ones((4, 1), dtype=jnp.float64)
     amplitude_log_psi = model.apply({"params": freeze(amplitude_changed)}, sigma)
     assert not jnp.allclose(jnp.real(amplitude_log_psi), jnp.real(log_psi))
     assert jnp.allclose(jnp.imag(amplitude_log_psi), jnp.imag(log_psi))

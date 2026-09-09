@@ -23,6 +23,63 @@ from samplers.importance_weights import stable_log_weights, stable_log_weights_s
 from samplers.neural_importance_sampling import sample_proposals_and_metrics
 
 
+def proposal_training_weights(
+    weights: jax.Array,
+    *,
+    ess_fraction: float,
+    ess_floor: float,
+    n_proposals: int,
+) -> tuple[jax.Array, float, float]:
+    """Make safe proposal-MLE weights without changing the NIS estimator.
+
+    A very low-ESS NIS pool can be dominated by one configuration.  Fitting an
+    expressive autoregressive proposal directly to that pool can make the
+    proposal deterministic in one optimiser step, after which neither NIS nor
+    stochastic reconfiguration has any support to recover.  This function
+    mixes the *proposal-training* distribution with the uniform distribution
+    only when its ESS fraction falls below ``ess_floor``:
+
+    ``w_train = (1 - mix) w_nis + mix / N``.
+
+    ``mix`` is chosen from the already available scalar ESS.  Therefore this
+    requires no extra proposal draw, target evaluation, or collective beyond
+    the reductions used to form the original NIS weights.  The weighted target
+    energy, force, and quantum geometric tensor continue to use ``w_nis``
+    unchanged.
+    """
+    if not 0.0 <= ess_floor <= 1.0:
+        raise ValueError("ess_floor must be between zero and one")
+    if n_proposals < 1:
+        raise ValueError("n_proposals must be positive")
+
+    raw_ess_fraction = float(ess_fraction)
+    if not 0.0 < raw_ess_fraction <= 1.0:
+        raise ValueError("ess_fraction must lie in (0, 1]")
+
+    # At the floor this becomes the original objective. Below it, the smooth
+    # schedule rapidly protects against a one-configuration MLE target while
+    # retaining a nonzero weighted learning signal for proposal adaptation.
+    uniform_mixture = (
+        0.0
+        if ess_floor == 0.0 or raw_ess_fraction >= ess_floor
+        else 1.0 - raw_ess_fraction / ess_floor
+    )
+    training_weights = (
+        (1.0 - uniform_mixture) * weights
+        + uniform_mixture / float(n_proposals)
+    )
+
+    # Analytic ESS of the mixture. It is valid for a globally normalised pool,
+    # including a NetKet-native sharded array, and avoids another reduction.
+    inverse_training_ess_fraction = (
+        (1.0 - uniform_mixture) ** 2 / raw_ess_fraction
+        + 2.0 * uniform_mixture
+        - uniform_mixture**2
+    )
+    training_ess_fraction = 1.0 / inverse_training_ess_fraction
+    return training_weights, uniform_mixture, training_ess_fraction
+
+
 class WeightedNISState(nk.vqs.VariationalState):
     """A scalable, NetKet-compatible state evaluated with weighted NIS.
 
@@ -121,6 +178,7 @@ class WeightedNISState(nk.vqs.VariationalState):
         self._last_local_energies: jax.Array | None = None
         self._last_statistics: nk.stats.Stats | None = None
         self._last_diagnostics: dict[str, Any] = {}
+        self._last_proposal_training_info: dict[str, float] = {}
 
         self._key, target_init_key, proposal_init_key = jax.random.split(self._key, 3)
         # Keep held-out diagnostics on an independent PRNG stream so enabling
@@ -446,6 +504,11 @@ class WeightedNISState(nk.vqs.VariationalState):
     def last_statistics(self):
         return self._last_statistics
 
+    @property
+    def last_proposal_training_info(self) -> dict[str, float]:
+        """Diagnostics for the most recent proposal MLE update."""
+        return dict(self._last_proposal_training_info)
+
     def reset(self):
         """Invalidate parameter-dependent summaries without dropping the last pool.
 
@@ -672,13 +735,23 @@ class WeightedNISState(nk.vqs.VariationalState):
         stats, gradient = self.expect_and_grad(operator)
         return stats, gradient, self.last_diagnostics
 
-    def train_proposal(self, optimizer, optimizer_state, *, n_steps=1, batch_size=None):
+    def train_proposal(
+        self,
+        optimizer,
+        optimizer_state,
+        *,
+        n_steps=1,
+        batch_size=None,
+        ess_floor: float = 0.0,
+    ):
         """Fit the proposal to the weighted pool from the latest target estimate.
 
         The training configurations are sampled from the normalized NIS weights,
         so this is a weighted maximum-likelihood update of ``q_phi``.  It makes
         no claim that the resampled batch is an iid target batch for energy or
-        gradient estimation.
+        gradient estimation. When ``ess_floor`` is positive, a low-ESS pool is
+        uniformly mixed for this proposal-only objective. Target estimators
+        remain exactly weighted by the original NIS weights.
         """
         if self._last_batch is None:
             raise RuntimeError("evaluate an operator before training the proposal")
@@ -687,6 +760,18 @@ class WeightedNISState(nk.vqs.VariationalState):
 
         sigma = self._last_batch["sigma_prop"]
         weights = self._last_batch["weight_info"]["weights_normalized"]
+        raw_ess_fraction = float(jax.device_get(self._last_diagnostics["ESSFrac"]))
+        weights, uniform_mixture, training_ess_fraction = proposal_training_weights(
+            weights,
+            ess_fraction=raw_ess_fraction,
+            ess_floor=float(ess_floor),
+            n_proposals=self.n_samples,
+        )
+        self._last_proposal_training_info = {
+            "RawESSFraction": raw_ess_fraction,
+            "UniformMixture": uniform_mixture,
+            "TrainingESSFraction": training_ess_fraction,
+        }
         if self._uses_native_sharding:
             # This is the exact weighted MLE objective over the global pool.
             # Resampling a sharded categorical minibatch would add communication

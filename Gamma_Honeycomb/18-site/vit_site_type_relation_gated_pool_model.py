@@ -155,6 +155,155 @@ class SeparatedAmplitudePhaseAttentionPooledOutputHead(nn.Module):
         return log_amplitude + 1j * phase
 
 
+class RealAmplitudePhaseMLPOutputHead(nn.Module):
+    """Two independent real scalar MLP heads over one pooled representation.
+
+    The amplitude head directly returns ``A_theta(sigma)`` and the phase head
+    directly returns ``phi_theta(sigma)``. No complex-valued parameters or
+    complex nonlinearities are used: ``log_psi = A + 1j * phi``. Small final
+    projections keep the initial wavefunction broad without limiting either
+    scalar head during optimisation.
+    """
+
+    d_model: int
+    data_type: jnp.dtype = jnp.float64
+    zero_imag_branch: bool = False
+    final_kernel_stddev: float = 1.0e-3
+
+    @nn.compact
+    def __call__(self, x):
+        h = AttentionPooling(
+            embed_dim=self.d_model,
+            data_type=self.data_type,
+            name="AttentionPooling",
+        )(x)
+        h = nn.LayerNorm(
+            dtype=self.data_type,
+            param_dtype=self.data_type,
+            name="out_layer_norm",
+        )(h)
+
+        # Real scalar amplitude MLP: this branch exclusively controls Re(log ψ).
+        amplitude_features = nn.Dense(
+            self.d_model,
+            dtype=self.data_type,
+            param_dtype=self.data_type,
+            name="amplitude_hidden",
+        )(h)
+        amplitude_features = jax.nn.gelu(amplitude_features)
+        log_amplitude = nn.Dense(
+            1,
+            dtype=self.data_type,
+            param_dtype=self.data_type,
+            kernel_init=normal(stddev=self.final_kernel_stddev),
+            bias_init=nn.initializers.zeros,
+            name="amplitude_output",
+        )(amplitude_features)[..., 0]
+
+        # Independent real scalar phase MLP: this branch exclusively controls
+        # Im(log ψ), with no wrapping or bounded activation at the output.
+        phase_features = nn.Dense(
+            self.d_model,
+            dtype=self.data_type,
+            param_dtype=self.data_type,
+            name="phase_hidden",
+        )(h)
+        phase_features = jax.nn.gelu(phase_features)
+        phase = nn.Dense(
+            1,
+            dtype=self.data_type,
+            param_dtype=self.data_type,
+            kernel_init=normal(stddev=self.final_kernel_stddev),
+            bias_init=nn.initializers.zeros,
+            name="phase_output",
+        )(phase_features)[..., 0]
+
+        log_amplitude = jnp.real(log_amplitude)
+        phase = jnp.real(phase)
+        if self.zero_imag_branch:
+            phase = jnp.zeros_like(phase)
+        return log_amplitude + 1j * phase
+
+
+class StabilizedAmplitudePhaseAttentionPooledOutputHead(nn.Module):
+    """Separated head with a deliberately broad initial amplitude distribution.
+
+    The ordinary separated head applies ``sum(log_cosh(a))`` to a layer-
+    normalised vector. At larger ``d_model`` this can make a freshly
+    initialised wavefunction extremely peaked before NIS has learned a useful
+    proposal. A small, real, trainable gain keeps the initial amplitude broad
+    while retaining the full representational range once optimisation grows
+    the gain. This is a distinct head so existing output-head checkpoints and
+    their behaviour remain unchanged.
+    """
+
+    d_model: int
+    data_type: jnp.dtype = jnp.float64
+    zero_imag_branch: bool = False
+    initial_amplitude_gain: float = 0.10
+
+    @nn.compact
+    def __call__(self, x):
+        h = AttentionPooling(
+            embed_dim=self.d_model,
+            data_type=self.data_type,
+            name="AttentionPooling",
+        )(x)
+        h = nn.LayerNorm(
+            dtype=self.data_type,
+            param_dtype=self.data_type,
+            name="out_layer_norm",
+        )(h)
+
+        amplitude = nn.Dense(
+            self.d_model,
+            dtype=self.data_type,
+            param_dtype=self.data_type,
+            name="amplitude_dense",
+        )(h)
+        amplitude = nn.LayerNorm(
+            dtype=self.data_type,
+            param_dtype=self.data_type,
+            name="amplitude_layer_norm",
+        )(amplitude)
+        amplitude_gain = self.param(
+            "amplitude_gain",
+            lambda _key, shape, dtype: jnp.full(
+                shape, self.initial_amplitude_gain, dtype
+            ),
+            (),
+            self.data_type,
+        )
+        amplitude = jnp.real(amplitude * amplitude_gain)
+        log_amplitude = jnp.sum(log_cosh(amplitude), axis=-1)
+
+        phase_features = nn.Dense(
+            self.d_model,
+            dtype=self.data_type,
+            param_dtype=self.data_type,
+            name="phase_dense",
+        )(h)
+        phase_features = nn.LayerNorm(
+            dtype=self.data_type,
+            param_dtype=self.data_type,
+            name="phase_layer_norm",
+        )(phase_features)
+        phase_features = jax.nn.gelu(phase_features)
+        phase = nn.Dense(
+            1,
+            dtype=self.data_type,
+            param_dtype=self.data_type,
+            kernel_init=normal(stddev=1.0e-3),
+            bias_init=nn.initializers.zeros,
+            name="phase_output",
+        )(phase_features)[..., 0]
+        phase = jnp.real(phase)
+        if self.zero_imag_branch:
+            phase = jnp.zeros_like(phase)
+
+        return log_amplitude + 1j * phase
+
+
 class RelationAwareSelfAttention(nn.Module):
     embed_dim: int
     num_heads: int
@@ -315,14 +464,6 @@ class KitaevSiteTypeRelationGatedPoolViT(nn.Module):
             name="patch_embed",
         )(x)
 
-        pos_emb = self.param(
-            "pos_emb",
-            normal(stddev=0.02),
-            (n_patches, self.embed_dim),
-            self.data_type,
-        )
-        x = x + pos_emb[None, :, :]
-
         site_type_ids = self.site_type_ids
         relation_matrix = self.relation_matrix
         if self.patch_size > 1:
@@ -377,10 +518,25 @@ class KitaevSiteTypeRelationGatedPoolViT(nn.Module):
                 zero_imag_branch=self.zero_imag_branch,
                 name="SeparatedAmplitudePhaseAttentionPooledOutputHead",
             )(x)
+        elif self.output_head_variant == "real_amplitude_phase_mlp":
+            log_psi = RealAmplitudePhaseMLPOutputHead(
+                d_model=self.embed_dim,
+                data_type=self.data_type,
+                zero_imag_branch=self.zero_imag_branch,
+                name="RealAmplitudePhaseMLPOutputHead",
+            )(x)
+        elif self.output_head_variant == "stabilized_amplitude_phase":
+            log_psi = StabilizedAmplitudePhaseAttentionPooledOutputHead(
+                d_model=self.embed_dim,
+                data_type=self.data_type,
+                zero_imag_branch=self.zero_imag_branch,
+                name="StabilizedAmplitudePhaseAttentionPooledOutputHead",
+            )(x)
         else:
             raise ValueError(
-                "output_head_variant must be 'legacy' or "
-                f"'separated_amplitude_phase', got {self.output_head_variant!r}."
+                "output_head_variant must be 'legacy', 'separated_amplitude_phase', "
+                "'real_amplitude_phase_mlp', or 'stabilized_amplitude_phase', got "
+                f"{self.output_head_variant!r}."
             )
 
         if self.learn_phase:
@@ -392,6 +548,8 @@ __all__ = [
     "AttentionPooling",
     "AttentionPooledOutputHead",
     "SeparatedAmplitudePhaseAttentionPooledOutputHead",
+    "RealAmplitudePhaseMLPOutputHead",
+    "StabilizedAmplitudePhaseAttentionPooledOutputHead",
     "GatedSiteTypeRelationTransformerBlock",
     "KitaevSiteTypeRelationGatedPoolViT",
     "RelationAwareSelfAttention",

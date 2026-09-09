@@ -23,20 +23,20 @@ from run_gamma_nis import NISRunConfig, run_experiment
 # -------------------- Experiment parameters: edit here --------------------
 # The gated model uses seven relation classes: self, X/Y/Z bonds, distances
 # two and three, and one generic farther-site relation. Attention remains
-# dense across all sites. Its output head separates real log-amplitude from
-# real phase, without applying log_cosh to a complex value.
+# dense across all sites. Its output head uses independent real scalar MLPs
+# for log-amplitude and phase: log_psi = A + 1j * phi.
 CONFIG = NISRunConfig(
     # Geometry and target model
     num_sites=18,
     site_dir=str(SITE_DIR),
     variant="gated",
     execution_backend="netket",
-    embed_dim=42,
+    embed_dim=32,
     num_heads=2,
-    num_layers=2,
-    mlp_hidden_dim=84,
+    num_layers=6,
+    mlp_hidden_dim=64,
     patch_size=1,
-    gated_output_head_variant="separated_amplitude_phase",
+    gated_output_head_variant="real_amplitude_phase_mlp",
 
     # Run length and output
     num_iterations=10000,
@@ -54,11 +54,14 @@ CONFIG = NISRunConfig(
     use_multi_gpu=True,
 
     # Autoregressive proposal training
-    proposal_embed_dim=42,
+    proposal_embed_dim=32,
     proposal_num_layers=2,
     proposal_lr=1.0e-2,
     proposal_train_steps=1,
     proposal_train_batch_size=1024,
+    # Low-ESS proposal updates are uniformly tempered before MLE fitting. This
+    # costs no extra target/proposal evaluation and prevents early collapse.
+    proposal_train_ess_floor=0.05,
 
     # NetKet-style weighted minimum stochastic reconfiguration
     target_update="netket_sr",
@@ -68,7 +71,7 @@ CONFIG = NISRunConfig(
     sr_diag_shift=1.0e-3,
     sr_chunk_size=2048,
     sr_trust_region=5.0e-1,
-    sr_momentum=0.9,
+    sr_momentum=0.8,
     sr_proj_reg=None,
     target_grad_batch_size=2048,
     local_energy_chunk_size=16384,
