@@ -9,6 +9,7 @@ without incorrectly presenting resampled NIS configurations as iid samples.
 from __future__ import annotations
 
 from collections.abc import Mapping
+import math
 from typing import Any
 
 import jax
@@ -53,8 +54,17 @@ def proposal_training_weights(
         raise ValueError("n_proposals must be positive")
 
     raw_ess_fraction = float(ess_fraction)
-    if not 0.0 < raw_ess_fraction <= 1.0:
+    if not math.isfinite(raw_ess_fraction) or raw_ess_fraction <= 0.0:
         raise ValueError("ess_fraction must lie in (0, 1]")
+    if raw_ess_fraction > 1.0:
+        # ESS/N is mathematically bounded by one. A tiny excess appears when
+        # nearly uniform float64 weights are summed in a different order on a
+        # CPU or a sharded accelerator. Accept only that round-off case rather
+        # than concealing a materially invalid diagnostic.
+        if raw_ess_fraction <= 1.0 + 1.0e-12:
+            raw_ess_fraction = 1.0
+        else:
+            raise ValueError("ess_fraction must lie in (0, 1]")
 
     # At the floor this becomes the original objective. Below it, the smooth
     # schedule rapidly protects against a one-configuration MLE target while

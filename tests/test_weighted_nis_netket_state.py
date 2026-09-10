@@ -80,6 +80,18 @@ def test_proposal_training_weights_temper_only_low_ess_pools():
     assert jnp.allclose(unchanged, 0.25)
     assert unchanged_ess_fraction == 1.0
 
+    # Floating-point reductions of a uniform pool can overshoot one by a few
+    # ulps. This must remain a no-op proposal update rather than a crash.
+    rounded, mixture, rounded_ess_fraction = proposal_training_weights(
+        jnp.full((4,), 0.25),
+        ess_fraction=1.0 + 1.0e-14,
+        ess_floor=0.50,
+        n_proposals=4,
+    )
+    assert mixture == 0.0
+    assert jnp.allclose(rounded, 0.25)
+    assert rounded_ess_fraction == 1.0
+
 
 def test_weighted_nis_state_returns_netket_stats_and_parameter_tree_gradient():
     operator, state = _make_state()
