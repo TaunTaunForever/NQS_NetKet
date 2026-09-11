@@ -1011,6 +1011,14 @@ def run_netket_experiment(config: NISRunConfig):
     if config.compute_exact_ground_energy and graph.n_nodes < 24:
         exact_ground_energy = float(nk.exact.lanczos_ed(hamiltonian, k=1)[0])
         print("Exact ground-state energy (NetKet Lanczos ED):", exact_ground_energy)
+    target_parameter_count = sum(
+        int(leaf.size) for leaf in jax.tree_util.tree_leaves(state.parameters)
+    )
+    proposal_parameter_count = sum(
+        int(leaf.size) for leaf in jax.tree_util.tree_leaves(state.proposal_parameters)
+    )
+    print(f"Target model parameters: {target_parameter_count:,}")
+    print(f"Proposal network parameters: {proposal_parameter_count:,}")
     print("JAX devices:", jax.devices())
     if state.uses_native_sharding:
         print(
@@ -1257,6 +1265,14 @@ def _run_explicit_jax_experiment(config: NISRunConfig):
     if config.compute_exact_ground_energy and graph.n_nodes < 24:
         exact_ground_energy = float(nk.exact.lanczos_ed(hamiltonian, k=1)[0])
         print("Exact ground-state energy (NetKet Lanczos ED):", exact_ground_energy)
+    target_parameter_count = sum(
+        int(leaf.size) for leaf in jax.tree_util.tree_leaves(target_parameters)
+    )
+    proposal_parameter_count = sum(
+        int(leaf.size) for leaf in jax.tree_util.tree_leaves(proposal_parameters)
+    )
+    print(f"Target model parameters: {target_parameter_count:,}")
+    print(f"Proposal network parameters: {proposal_parameter_count:,}")
     print("JAX devices:", jax.devices())
 
     devices = jax.local_devices()
