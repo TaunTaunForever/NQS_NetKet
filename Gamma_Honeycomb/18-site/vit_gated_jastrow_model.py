@@ -38,6 +38,7 @@ class GatedJastrowViT(nn.Module):
     data_type: jnp.dtype = jnp.float64
     permutation: Optional[Tuple[int, ...]] = None
     gate_init: float = 0.8
+    relation_value_modulation: bool = False
 
     @nn.compact
     def __call__(self, sigma):
@@ -117,6 +118,7 @@ class GatedJastrowViT(nn.Module):
             data_type=self.data_type,
             permutation=self.permutation,
             gate_init=self.gate_init,
+            relation_value_modulation=self.relation_value_modulation,
             name="GatedTransformer",
         )(sigma)
 

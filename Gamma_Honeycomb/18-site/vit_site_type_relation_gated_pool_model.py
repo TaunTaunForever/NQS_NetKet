@@ -305,11 +305,22 @@ class StabilizedAmplitudePhaseAttentionPooledOutputHead(nn.Module):
 
 
 class RelationAwareSelfAttention(nn.Module):
+    """Relation-aware multi-head attention for the gated Gamma-honeycomb ViT.
+
+    The checkpoint-compatible default adds a learned relation vector to each
+    transmitted value.  When ``relation_value_modulation`` is enabled, two
+    zero-initialised relation tables additionally apply a channel-wise affine
+    correction to the content of that value.  The zero initialisation makes
+    the modulated operator exactly equal to the historical additive-value
+    operator at initialisation.
+    """
+
     embed_dim: int
     num_heads: int
     relation_matrix: Tuple[Tuple[int, ...], ...]
     num_relation_types: int
     data_type: jnp.dtype = jnp.float64
+    relation_value_modulation: bool = False
 
     @nn.compact
     def __call__(self, x):
@@ -361,6 +372,38 @@ class RelationAwareSelfAttention(nn.Module):
         relation_values = relation_value_table[:, relation, :]
         y = jnp.einsum("bhij,bhjd->bhid", attn, v)
         y = y + jnp.einsum("bhij,hijd->bhid", attn, relation_values)
+
+        if self.relation_value_modulation:
+            # These are deltas around the existing additive relation-value
+            # attention.  Both begin at zero, so enabling this option does
+            # not change the initial forward map relative to the legacy
+            # operator when all other parameters are shared.
+            relation_value_scale_delta_table = self.param(
+                "relation_value_scale_delta",
+                nn.initializers.zeros,
+                (self.num_heads, self.num_relation_types, head_dim),
+                self.data_type,
+            )
+            relation_value_shift_table = self.param(
+                "relation_value_shift",
+                nn.initializers.zeros,
+                (self.num_heads, self.num_relation_types, head_dim),
+                self.data_type,
+            )
+            relation_value_scale_delta = relation_value_scale_delta_table[:, relation, :]
+            relation_value_shift = relation_value_shift_table[:, relation, :]
+
+            # For a query-site i and key-site j, transmit
+            #   (1 + delta_gamma[r_ij]) * v_j + e[r_ij] + delta_beta[r_ij].
+            # ``relation_values`` above is the existing e[r_ij] term; this
+            # correction therefore preserves legacy additive relation values.
+            relation_modulation = (
+                relation_value_scale_delta[None, :, :, :, :]
+                * v[:, :, None, :, :]
+                + relation_value_shift[None, :, :, :, :]
+            )
+            y = y + jnp.einsum("bhij,bhijd->bhid", attn, relation_modulation)
+
         y = y.transpose(0, 2, 1, 3).reshape(batch_size, n_tokens, embed_dim)
 
         return nn.Dense(
@@ -379,6 +422,7 @@ class GatedSiteTypeRelationTransformerBlock(nn.Module):
     num_relation_types: int
     data_type: jnp.dtype = jnp.float64
     gate_init: float = 0.8
+    relation_value_modulation: bool = False
 
     @nn.compact
     def __call__(self, x):
@@ -391,6 +435,7 @@ class GatedSiteTypeRelationTransformerBlock(nn.Module):
             relation_matrix=self.relation_matrix,
             num_relation_types=self.num_relation_types,
             data_type=self.data_type,
+            relation_value_modulation=self.relation_value_modulation,
             name="RelationAwareSelfAttention",
         )(y)
         attn_gate = jax.nn.sigmoid(
@@ -438,6 +483,9 @@ class KitaevSiteTypeRelationGatedPoolViT(nn.Module):
     data_type: jnp.dtype = jnp.float64
     permutation: Optional[Tuple[int, ...]] = None
     gate_init: float = 0.8
+    # Opt-in because this introduces two new parameter tables in every
+    # attention layer.  ``False`` preserves the historical checkpoint tree.
+    relation_value_modulation: bool = False
 
     @nn.compact
     def __call__(self, sigma):
@@ -501,6 +549,7 @@ class KitaevSiteTypeRelationGatedPoolViT(nn.Module):
                 num_relation_types=num_relation_types,
                 data_type=self.data_type,
                 gate_init=self.gate_init,
+                relation_value_modulation=self.relation_value_modulation,
                 name=f"GatedSiteTypeRelationTransformerBlock_{layer}",
             )(x)
 

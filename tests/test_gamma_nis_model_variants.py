@@ -70,6 +70,61 @@ def test_18site_gated_target_initializes_with_seven_relation_classes():
     assert jnp.all(jnp.isfinite(log_psi))
 
 
+def test_gated_relation_value_modulation_is_neutral_and_trainable_at_start():
+    """Zero-initialised FiLM deltas reproduce additive relation-value attention."""
+    site_dir = Path(__file__).resolve().parents[1] / "Gamma_Honeycomb" / "18-site"
+    common = dict(
+        num_sites=18,
+        site_dir=str(site_dir),
+        variant="gated",
+        embed_dim=4,
+        num_heads=2,
+        num_layers=1,
+        mlp_hidden_dim=8,
+        patch_size=1,
+        gated_output_head_variant="real_amplitude_phase_mlp",
+    )
+    baseline_config = NISRunConfig(**common)
+    modulated_config = NISRunConfig(
+        **common, gated_relation_value_modulation=True
+    )
+    graph, symmetry_group, _hilbert, _hamiltonian = build_hamiltonian(baseline_config)
+    sigma = jnp.where(jnp.arange(graph.n_nodes) % 2 == 0, 1.0, -1.0)[None, :]
+
+    baseline_model = build_target_model(baseline_config, graph, symmetry_group)
+    modulated_model = build_target_model(modulated_config, graph, symmetry_group)
+    baseline_variables = baseline_model.init(jax.random.PRNGKey(123), sigma)
+    baseline_log_psi = baseline_model.apply(baseline_variables, sigma)
+
+    # Start the modulated model from the exact baseline parameter tree and add
+    # only its two zero-valued parameter tables.
+    modulated_parameters = unfreeze(baseline_variables["params"])
+    attention_parameters = modulated_parameters[
+        "GatedSiteTypeRelationTransformerBlock_0"
+    ]["RelationAwareSelfAttention"]
+    attention_parameters["relation_value_scale_delta"] = jnp.zeros((2, 7, 2))
+    attention_parameters["relation_value_shift"] = jnp.zeros((2, 7, 2))
+    modulated_parameters = freeze(modulated_parameters)
+
+    neutral_log_psi = modulated_model.apply({"params": modulated_parameters}, sigma)
+    assert jnp.allclose(neutral_log_psi, baseline_log_psi, rtol=1.0e-12, atol=1.0e-12)
+
+    shifted_parameters = unfreeze(modulated_parameters)
+    shifted_parameters["GatedSiteTypeRelationTransformerBlock_0"][
+        "RelationAwareSelfAttention"
+    ]["relation_value_shift"] = jnp.ones((2, 7, 2), dtype=jnp.float64)
+    shifted_parameters = freeze(shifted_parameters)
+    shifted_log_psi = modulated_model.apply({"params": shifted_parameters}, sigma)
+    assert not jnp.allclose(shifted_log_psi, neutral_log_psi)
+
+    def real_loss(parameters):
+        return jnp.sum(jnp.real(modulated_model.apply({"params": parameters}, sigma)))
+
+    gradients = jax.grad(real_loss)(shifted_parameters)
+    gradient_leaves = jax.tree.leaves(gradients)
+    assert all(jnp.all(jnp.isfinite(leaf)) for leaf in gradient_leaves)
+
+
 def test_18site_gated_jastrow_target_adds_the_expected_pair_residual():
     site_dir = Path(__file__).resolve().parents[1] / "Gamma_Honeycomb" / "18-site"
     config = NISRunConfig(

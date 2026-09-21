@@ -32,21 +32,24 @@ CONFIG = NISRunConfig(
     variant="gated",
     execution_backend="netket",
     embed_dim=18,
-    num_heads=2,
-    num_layers=2,
-    mlp_hidden_dim=64,
+    num_heads=3,
+    num_layers=6,
+    mlp_hidden_dim=48,
     patch_size=1,
     gated_output_head_variant="real_amplitude_phase_mlp",
+    # Channel-wise relation-conditioned value modulation. This adds new
+    # attention parameters, so use a fresh target checkpoint for this model.
+    gated_relation_value_modulation=True,
 
     # Run length and output
     num_iterations=10000,
     seed=0,
-    diagnostics_dir="results/nis/gamma_18site_gated",
+    diagnostics_dir="results/nis/gamma_18site_gated_value_modulation",
     resume_target_checkpoint=None,
     resume_proposal_checkpoint=None,
 
     # NIS sampling. Keep this divisible by the number of visible GPUs.
-    n_proposals=3 * 512,
+    n_proposals=3 * 256,
     num_samples=1024,
     ess_threshold=0.05,
     always_update_target=True,
@@ -54,7 +57,7 @@ CONFIG = NISRunConfig(
     use_multi_gpu=True,
 
     # Autoregressive proposal training
-    proposal_embed_dim=32,
+    proposal_embed_dim=24,
     proposal_num_layers=2,
     proposal_lr=1.0e-2,
     proposal_train_steps=1,

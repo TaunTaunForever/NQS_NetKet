@@ -84,6 +84,10 @@ class NISRunConfig:
     # Selects the gated target's output head without changing any NIS or SR
     # behavior. Keep ``legacy`` for checkpoint-compatible gated models.
     gated_output_head_variant: str = "legacy"
+    # Opt-in channel-wise relation-conditioned value modulation in the gated
+    # attention layers.  The default retains the checkpoint-compatible
+    # additive relation-value attention.
+    gated_relation_value_modulation: bool = False
     # GCNN-only architecture controls. ``None`` retains the corresponding
     # generic values above for backwards-compatible programmatic use.
     gcnn_features: int | None = None
@@ -454,11 +458,15 @@ def build_target_model(config: NISRunConfig, graph, symmetry_group):
                 relation_matrix=relations,
                 site_type_ids=site_types,
                 output_head_variant=config.gated_output_head_variant,
+                relation_value_modulation=config.gated_relation_value_modulation,
             )
         if config.variant == "gated_jastrow":
             gated_jastrow_module = _load_gated_jastrow_module(site_dir)
             return gated_jastrow_module.GatedJastrowViT(
-                **common, relation_matrix=relations, site_type_ids=site_types
+                **common,
+                relation_matrix=relations,
+                site_type_ids=site_types,
+                relation_value_modulation=config.gated_relation_value_modulation,
             )
         if config.variant == "gated_projected":
             gated_module = _load_gated_relation_module(site_dir)
@@ -467,6 +475,7 @@ def build_target_model(config: NISRunConfig, graph, symmetry_group):
                 relation_matrix=relations,
                 site_type_ids=site_types,
                 output_head_variant=config.gated_output_head_variant,
+                relation_value_modulation=config.gated_relation_value_modulation,
             )
             site_symmetry_group = gamma_site_permutation_symmetry_group(
                 graph, symmetry_group
