@@ -166,6 +166,38 @@ def test_netket_style_weighted_minsr_matches_dense_weighted_qgt_solve():
     assert jnp.allclose(flat_sample_space, dense_direction, rtol=2.0e-7, atol=2.0e-7)
 
 
+def test_minsr_heldout_residual_uses_actual_damping_and_momentum():
+    state, batch, local_energies = _make_exact_state()
+    force = state._target_gradient(batch, local_energies)
+    solver = WeightedMinSR(
+        diag_shift=0.1,
+        maxiter=64,
+        tol=1.0e-10,
+        chunk_size=2,
+        trust_region=None,
+        direct_solver="matrix_free",
+        momentum=0.35,
+    )
+    solver._last_momentum_direction = jax.tree_util.tree_map(
+        lambda leaf: jnp.full_like(leaf, 0.03125), state.parameters
+    )
+    direction = solver(state, force)
+    assert solver.last_info["CGConverged"]
+    assert solver.heldout_relative_residual(state, force, batch) < 1.0e-5
+
+    # Compare the matrix-free held-out tangent risk against the explicit
+    # realified sample-space Jacobian, including its factor-two energy target.
+    risk = solver.heldout_tangent_risk(state, batch, local_energies, direction)
+    sample_jacobian, rhs, _ = _explicit_weighted_minsr_terms(
+        state, batch, local_energies
+    )
+    flat_direction, _ = jax.flatten_util.ravel_pytree(direction)
+    expected_risk = jnp.sum((sample_jacobian @ flat_direction - rhs) ** 2)
+    expected_baseline = jnp.sum(rhs**2)
+    assert jnp.allclose(risk["SRTangentRisk"], expected_risk, rtol=1.0e-6)
+    assert jnp.allclose(risk["SRTangentRiskAtZero"], expected_baseline, rtol=1.0e-6)
+
+
 def test_weighted_minsr_reliable_solves_relax_relative_damping():
     """A reliable solve restores the established gentle damping relaxation."""
     minsr = WeightedMinSR(diag_shift=0.01, maxiter=100, trust_region=None)

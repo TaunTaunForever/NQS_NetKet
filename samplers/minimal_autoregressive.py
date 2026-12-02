@@ -11,6 +11,7 @@ class MinimalAutoregressiveTransformer(nn.Module):
     # experiment configuration passes this explicitly for production runs.
     num_layers: int = 4
     probability_floor: float = 1e-8
+    uniform_logits_init: bool = False
 
     @nn.compact
     def __call__(self, sigma):
@@ -30,4 +31,9 @@ class MinimalAutoregressiveTransformer(nn.Module):
             y = nn.Dense(2 * self.embed_dim, dtype=jnp.float64, name=f"ff1_{i}")(y)
             y = nn.gelu(y)
             x = x + nn.Dense(self.embed_dim, dtype=jnp.float64, name=f"ff2_{i}")(y)
+        # Historical runs used Flax's random Dense kernel. Uniform output
+        # initialization remains available as an opt-in safeguard.
+        if self.uniform_logits_init:
+            return nn.Dense(2, dtype=jnp.float64, kernel_init=nn.initializers.zeros,
+                            bias_init=nn.initializers.zeros, name="logits")(x)
         return nn.Dense(2, dtype=jnp.float64, name="logits")(x)

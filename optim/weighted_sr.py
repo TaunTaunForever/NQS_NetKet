@@ -541,21 +541,9 @@ class WeightedSR:
                     jnp.conj(weight_chunk * (directional - weighted_directional_mean))
                 )[0]
                 result = _tree_add(result, partial)
-            # ``parameters`` are replicated while the proposal pool is sharded.
-            # A reverse-mode pullback therefore produces a *local* parameter
-            # contribution on every device.  Sum those contributions before
-            # entering the conjugate-gradient recurrence so every replica has
-            # the same global weighted quantum-geometric-tensor product.
-            #
-            # Without this collective, different replicas can reach the local
-            # residual tolerance at different iterations.  One replica then
-            # exits ``lax.while_loop`` while another enters its next matvec and
-            # waits forever at ``psum``.  This appears as a run stuck at a
-            # particular outer iteration with all GPUs fully occupied.
-            if sharded:
-                result = jax.tree_util.tree_map(
-                    lambda leaf: jax.lax.psum(leaf, "S"), result
-                )
+            # The pullback of replicated parameters already combines sample
+            # shards. Do not sum it again: doing so scales the QGT by the
+            # number of devices and changes the effective damping.
             damping_diagonal = jax.tree_util.tree_map(
                 lambda diagonal, parameter: diag_shift
                 * jnp.where(use_relative_damping, diagonal, jnp.ones_like(parameter)),
@@ -960,6 +948,19 @@ class WeightedSR:
             self.last_info["NextDiagShift"] = self._active_diag_shift
             self.last_info["NextTrustRegionMultiplier"] = self._trust_region_multiplier
 
+    def notify_skipped_update(self):
+        """Clear reusable solver state when the outer update is ESS-gated.
+
+        Unlike an energy-guard rejection, a skipped update is not evidence
+        that damping or the trust cap is inadequate. Keep those controls
+        unchanged, but do not carry a direction estimated from an obsolete
+        proposal pool into the next accepted solve.
+        """
+        self._last_solver_direction = None
+        self._last_solver_diag_shift = None
+        self._last_solver_metric_diagonal = None
+        self.last_info = {"UpdateSkipped": True}
+
     def _learning_rate_at(self, step):
         """Resolve the outer-SGD learning rate used by this SR application."""
         if callable(self.learning_rate):
@@ -1331,6 +1332,8 @@ class WeightedMinSR(WeightedSR):
         self._direct_cholesky_kernel_cache: dict[tuple[int, int], Callable] = {}
         self._distributed_cholesky_solve_cache: dict[tuple[int, str], Callable] = {}
         self._last_damping_diagonal = None
+        self._last_solver_momentum_reference = None
+        self._last_solver_momentum = 0.0
         # This is deliberately distinct from Krylov diagnostics. It is the
         # accepted, untrust-clipped update required by SPRING. A paired-energy
         # rejection clears it in ``notify_rejected_update``.
@@ -1361,6 +1364,88 @@ class WeightedMinSR(WeightedSR):
             ),
             metric_diagonal,
         )
+
+    def heldout_relative_residual(self, vstate, gradient, batch) -> float | None:
+        """Residual for the *actual* damped MinSR equation on a fresh pool.
+
+        The damping diagonal is fixed from the training solve. SPRING momentum
+        changes the right-hand side by ``momentum * D * previous_direction``.
+        Direct Cholesky paths do not retain this matrix-free diagnostic state.
+        """
+        if self._last_solver_direction is None or self._last_damping_diagonal is None:
+            return None
+        sigma = batch["sigma_prop"]
+        weights = jnp.asarray(batch["weight_info"]["weights_normalized"], dtype=jnp.float64)
+        weights = weights / vstate.global_sum(weights)
+        direction = self._last_solver_direction
+        product = self._weighted_qgt_matvec(
+            vstate, sigma, weights, direction, diag_shift=0.0
+        )
+        product = _tree_add(
+            product, _tree_multiply(self._last_damping_diagonal, direction)
+        )
+        rhs = gradient
+        if self._last_solver_momentum_reference is not None:
+            rhs = _tree_add(
+                rhs,
+                _tree_scale(
+                    _tree_multiply(
+                        self._last_damping_diagonal,
+                        self._last_solver_momentum_reference,
+                    ),
+                    self._last_solver_momentum,
+                ),
+            )
+        residual = _tree_add(rhs, _tree_scale(product, -1.0))
+        rhs_norm = jnp.sqrt(jnp.maximum(_tree_dot_real(rhs, rhs), 0.0))
+        residual_norm = jnp.sqrt(jnp.maximum(_tree_dot_real(residual, residual), 0.0))
+        return float(jax.device_get(jnp.where(rhs_norm > 0.0, residual_norm / rhs_norm, 0.0)))
+
+    def heldout_tangent_risk(self, vstate, batch, local_energies, direction):
+        """Held-out weighted tangent-prediction error without a Jacobian matrix.
+
+        The target ``2(E_loc - <E_loc>)`` matches the realified MinSR sample
+        right-hand side. The supplied direction is the actual, trust-clipped
+        direction returned to the optimizer. Risk below the zero-direction
+        baseline indicates that the tangent fit transfers to this pool.
+        """
+        sigma = batch["sigma_prop"]
+        weights = jnp.asarray(batch["weight_info"]["weights_normalized"], dtype=jnp.float64)
+        weights = weights / vstate.global_sum(weights)
+        # Direct Cholesky may promote its solve to float64 even when Flax
+        # parameters are float32; JAX JVP requires matching tangent dtypes.
+        direction = jax.tree_util.tree_map(
+            lambda tangent, parameter: jnp.asarray(tangent, dtype=parameter.dtype),
+            direction,
+            vstate.parameters,
+        )
+        if getattr(vstate, "uses_native_sharding", False):
+            chunk_size = self.chunk_size or vstate.n_samples_per_device
+            directional, _, _ = self._sharded_kernels(vstate, chunk_size)
+            tangent = directional(vstate.parameters, direction, sigma)
+        else:
+            chunk_size = self.chunk_size or sigma.shape[0]
+            values = []
+            for start in range(0, sigma.shape[0], chunk_size):
+                stop = min(start + chunk_size, sigma.shape[0])
+                directional, _ = self._kernels(vstate, stop - start)
+                values.append(
+                    directional(vstate.parameters, direction, sigma[start:stop])
+                )
+            tangent = jnp.concatenate(values)
+        centered_tangent = tangent - vstate.global_sum(weights * tangent)
+        energies = jnp.asarray(local_energies)
+        centered_target = 2.0 * (
+            energies - vstate.global_sum(weights * energies)
+        )
+        risk = jnp.real(vstate.global_sum(weights * jnp.abs(centered_tangent - centered_target) ** 2))
+        baseline = jnp.real(vstate.global_sum(weights * jnp.abs(centered_target) ** 2))
+        ratio = jnp.where(baseline > 0.0, risk / baseline, jnp.nan)
+        return {
+            "SRTangentRisk": float(jax.device_get(risk)),
+            "SRTangentRiskAtZero": float(jax.device_get(baseline)),
+            "SRTangentRiskRatio": float(jax.device_get(ratio)),
+        }
 
     def _next_automatic_diag_shift(
         self, active_diag_shift: float, reliable: bool
@@ -2198,10 +2283,8 @@ class WeightedMinSR(WeightedSR):
                     cotangent_chunk = jnp.real(cotangent_chunk).astype(output.dtype)
                 partial = pullback(cotangent_chunk)[0]
                 result = _tree_add(result, partial)
-            if sharded:
-                result = jax.tree_util.tree_map(
-                    lambda leaf: jax.lax.psum(leaf, "S"), result
-                )
+            # Reverse-mode through replicated parameters already aggregates
+            # the sample shards; an extra psum scales the adjoint again.
             return result
 
         def cg(
@@ -2471,11 +2554,22 @@ class WeightedMinSR(WeightedSR):
         self._last_solver_direction = None
         self._last_solver_diag_shift = None
         self._last_solver_metric_diagonal = None
+        self._last_damping_diagonal = None
+        self._last_solver_momentum_reference = None
+        self._last_solver_momentum = 0.0
         self._last_momentum_direction = None
         self._active_diag_shift = min(1.0e-1, 2.0 * self._active_diag_shift)
         if self.last_info is not None:
             self.last_info["PostUpdateRejected"] = True
             self.last_info["NextDiagShift"] = self._active_diag_shift
+
+    def notify_skipped_update(self):
+        """Clear MinSR and SPRING memory without changing damping."""
+        super().notify_skipped_update()
+        self._last_damping_diagonal = None
+        self._last_solver_momentum_reference = None
+        self._last_solver_momentum = 0.0
+        self._last_momentum_direction = None
 
     def __call__(self, vstate, gradient, step=None):
         """Return a NetKet-style weighted minimum-SR target direction."""
@@ -2492,6 +2586,11 @@ class WeightedMinSR(WeightedSR):
             batch["weight_info"]["weights_normalized"], dtype=jnp.float64
         )
         weights = weights / vstate.global_sum(weights)
+        # Direct solvers use a different damping equation. Do not retain a
+        # matrix-free held-out residual from an earlier update.
+        self._last_damping_diagonal = None
+        self._last_solver_momentum_reference = None
+        self._last_solver_momentum = 0.0
         if self.direct_solver == "distributed_cholesky":
             return self._distributed_cholesky_update(
                 vstate, sigma, weights, local_energies, step
@@ -2615,11 +2714,15 @@ class WeightedMinSR(WeightedSR):
             self._last_solver_direction = None
             self._last_solver_diag_shift = None
             self._last_solver_metric_diagonal = None
+            self._last_solver_momentum_reference = None
+            self._last_solver_momentum = 0.0
             self._last_momentum_direction = None
         else:
             self._last_solver_direction = raw_direction
             self._last_solver_diag_shift = active_diag_shift
             self._last_solver_metric_diagonal = metric_diagonal
+            self._last_solver_momentum_reference = previous_direction if use_momentum else None
+            self._last_solver_momentum = momentum
             self._last_momentum_direction = raw_direction
 
         self.last_info = {

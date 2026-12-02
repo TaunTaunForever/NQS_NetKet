@@ -5,23 +5,68 @@ from samplers.importance_weights import effective_sample_size
 
 
 def weighted_variational_statistics(local_estimators, weights_normalized):
-    """NetKet-style expectation statistics for weighted (SNIS/OIS) samples.
+    """NetKet-style expectation statistics for independent SNIS samples.
 
     ``Mean``, ``Variance`` and ``ErrorOfMean`` mirror the fields exposed by
-    ``nk.stats.Stats``.  The error estimate uses ESS in place of the raw sample
-    count because NIS weights reduce the number of effective target samples.
+    ``nk.stats.Stats``. The error is the self-normalized ratio-estimator
+    influence estimate for the real part of the expectation. The weighted
+    local-energy variance is a separate physical diagnostic. Neither quantity
+    accounts for finite-pool bias or missing modes of the proposal.
     """
     estimators = jnp.asarray(local_estimators)
     weights = jnp.asarray(weights_normalized, dtype=jnp.float64)
     mean = jnp.sum(weights * estimators)
     variance = jnp.real(jnp.sum(weights * jnp.abs(estimators - mean) ** 2))
     ess = effective_sample_size(weights)
+    n = weights.size
+    influence_variance = jnp.sum(
+        jnp.square(weights) * jnp.square(jnp.real(estimators - mean))
+    )
+    error = jnp.sqrt(influence_variance * (n / (n - 1))) if n > 1 else jnp.nan
     return {
         "Mean": mean,
         "Variance": variance,
-        "ErrorOfMean": jnp.sqrt(variance / ess),
+        "ErrorOfMean": error,
         "ESS": ess,
     }
+
+
+def paired_weighted_energy_difference(
+    before_local_energies,
+    before_weights,
+    after_local_energies,
+    after_weights,
+    *,
+    global_sum=jnp.sum,
+    n_samples=None,
+):
+    """Difference and uncertainty for two SNIS energies on the same pool.
+
+    The difference of the two self-normalized ratio influences retains the
+    covariance between the estimates. This estimates Monte Carlo uncertainty,
+    not finite-pool bias. ``global_sum`` supports a sharded proposal axis.
+    """
+    before = jnp.real(jnp.asarray(before_local_energies))
+    after = jnp.real(jnp.asarray(after_local_energies))
+    weights_before = jnp.asarray(before_weights, dtype=jnp.float64)
+    weights_after = jnp.asarray(after_weights, dtype=jnp.float64)
+    if not (before.shape == after.shape == weights_before.shape == weights_after.shape):
+        raise ValueError("paired energy arrays and weights must have matching shapes")
+    if n_samples is None:
+        n_samples = before.size
+    if n_samples < 2:
+        raise ValueError("paired energy uncertainty requires at least two proposal draws")
+
+    weights_before = weights_before / global_sum(weights_before)
+    weights_after = weights_after / global_sum(weights_after)
+    mean_before = global_sum(weights_before * before)
+    mean_after = global_sum(weights_after * after)
+    influence = (
+        weights_after * (after - mean_after)
+        - weights_before * (before - mean_before)
+    )
+    variance = (n_samples / (n_samples - 1)) * global_sum(influence**2)
+    return mean_after - mean_before, jnp.sqrt(jnp.maximum(variance, 0.0))
 
 def compare_distributions_smallN(logp_exact, logq_exact):
     lp, lq = (jnp.asarray(x, dtype=jnp.float64) for x in (logp_exact, logq_exact))

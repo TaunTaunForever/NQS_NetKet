@@ -34,8 +34,11 @@ from flax import serialization
 from netket.jax.sharding import gather
 
 from diagnostics.nis_logging import NISLogger
+from diagnostics.nis_checkpoint import save_training_checkpoint, restore_training_checkpoint
+from diagnostics.sr_damping_scan import scan_weighted_minsr_damping, make_exact_candidate_energy, heldout_update_energy_change
 from diagnostics.nis_metrics import (
     compare_distributions_smallN,
+    paired_weighted_energy_difference,
     summarize_weight_batch,
     weighted_variational_statistics,
 )
@@ -75,6 +78,7 @@ class NISRunConfig:
     # restart, which makes this useful for a conservative refinement phase.
     resume_target_checkpoint: str | None = None
     resume_proposal_checkpoint: str | None = None
+    resume_full_checkpoint: str | None = None
 
     embed_dim: int = 8
     num_heads: int = 2
@@ -101,6 +105,7 @@ class NISRunConfig:
     # size-specific launchers can tune it without touching sampler code.
     proposal_num_layers: int = 4
     proposal_embed_dim: int = 16
+    proposal_uniform_logits_init: bool = False
 
     target_lr: float = 1.0e-3
     # Optional exponential annealing. ``None`` keeps a constant target LR;
@@ -179,7 +184,8 @@ class NISRunConfig:
     # Proposal-only low-ESS safeguard. Below this ESS fraction, the weighted
     # proposal-MLE objective is mixed with a uniform distribution. It adds no
     # proposal draw or model evaluation and never changes target NIS/SR weights.
-    proposal_train_ess_floor: float = 0.05
+    proposal_train_ess_floor: float = 0.0
+    proposal_gradient_informed_mix: float = 0.0
     # Proposal MLE can be slowed or frozen after it has reached good coverage.
     # ``None`` preserves continual updates; zero freezes immediately.
     proposal_update_interval: int = 1
@@ -192,15 +198,27 @@ class NISRunConfig:
     compute_exact_ground_energy: bool = False
     exact_diagnostics_every: int = 25
     checkpoint_every: int = 25
+    versioned_checkpoint_every: int = 0
     # Draw a second, independent proposal pool every N iterations. It reports
-    # weighted energy/variance/force and an SR residual without affecting the
-    # optimisation pool. Zero disables this production diagnostic.
+    # weighted energy/variance/force, a corrected SR residual, and a tangent
+    # prediction risk without affecting the optimisation pool. Zero disables it.
     heldout_diagnostics_every: int = 0
+    heldout_update_energy_check: bool = False
+    # Opt-in, one-checkpoint diagnostic: compare damping values on identical
+    # training/held-out proposal pools, write JSON, and exit without training.
+    sr_damping_scan_shifts: tuple[float, ...] | None = None
+    sr_damping_scan_heldout_pools: int = 2
+    sr_damping_scan_energy_shifts: tuple[float, ...] = ()
+    sr_damping_scan_energy_steps: tuple[float, ...] = ()
+    sr_damping_scan_exact_candidates: bool = False
     # Optional paired post-update energy check. It evaluates the candidate
     # target on the proposal pool already drawn for the update, rejects a
     # statistically significant degradation, and restores the target and its
     # optimizer state. This is implemented by the NetKet weighted-NIS backend.
     post_update_energy_guard: bool = False
+    # Historical rule treats the two energy estimates as independent and
+    # uses sqrt(variance / ESS); "paired" is the newer correlated estimate.
+    post_update_uncertainty_mode: str = "historical"
     post_update_energy_guard_sigmas: float = 2.0
     post_update_min_ess_fraction: float = 0.10
     resample_method: str = "systematic"
@@ -885,6 +903,8 @@ def run_netket_experiment(config: NISRunConfig):
         raise ValueError("post_update_energy_guard_sigmas must be positive")
     if not 0.0 <= config.post_update_min_ess_fraction <= 1.0:
         raise ValueError("post_update_min_ess_fraction must be between zero and one")
+    if config.post_update_uncertainty_mode not in {"historical", "paired"}:
+        raise ValueError("post_update_uncertainty_mode must be 'historical' or 'paired'")
 
     graph, symmetry_group, hilbert, hamiltonian = build_hamiltonian(config)
     key = jax.random.PRNGKey(config.seed)
@@ -895,6 +915,7 @@ def run_netket_experiment(config: NISRunConfig):
         hilbert.size,
         config.proposal_embed_dim,
         num_layers=config.proposal_num_layers,
+        uniform_logits_init=config.proposal_uniform_logits_init,
     )
     initial_sigma = jnp.ones((2, hilbert.size), dtype=jnp.float64)
     target_variables = target.init(target_key, initial_sigma)
@@ -997,6 +1018,7 @@ def run_netket_experiment(config: NISRunConfig):
         proposal_train_steps=config.proposal_train_steps,
         proposal_train_batch_size=config.proposal_train_batch_size,
         proposal_train_ess_floor=config.proposal_train_ess_floor,
+        proposal_gradient_informed_mix=config.proposal_gradient_informed_mix,
         always_update_target=config.always_update_target,
         ess_threshold=config.ess_threshold,
         preconditioner=target_preconditioner,
@@ -1004,6 +1026,32 @@ def run_netket_experiment(config: NISRunConfig):
         proposal_freeze_after=config.proposal_freeze_after,
         heldout_diagnostics_every=config.heldout_diagnostics_every,
     )
+
+    checkpoint_ignored = {
+        "num_iterations", "diagnostics_dir", "resume_target_checkpoint", "resume_proposal_checkpoint",
+        "resume_full_checkpoint", "checkpoint_every", "versioned_checkpoint_every",
+        "compute_exact_ground_energy", "compute_exact_diagnostics", "exact_diagnostics_every",
+    }
+    compatibility = json.dumps({k: v for k, v in asdict(config).items() if k not in checkpoint_ignored}, sort_keys=True)
+    if config.resume_full_checkpoint:
+        if config.resume_target_checkpoint or config.resume_proposal_checkpoint:
+            raise ValueError("Full-state resume cannot be combined with parameter-only checkpoints")
+        if config.target_update not in {"netket_sr", "weighted_minsr"}:
+            raise ValueError("Full-state resume currently supports weighted minimum stochastic reconfiguration only")
+        key = restore_training_checkpoint(config.resume_full_checkpoint, driver, compatibility)
+        print(f"Restored full training state at step {driver.step_count}: {config.resume_full_checkpoint}")
+
+    if config.versioned_checkpoint_every:
+        if config.versioned_checkpoint_every < 1:
+            raise ValueError("versioned_checkpoint_every must be positive or zero")
+        start_step = int(driver.step_count)
+        final_step = start_step + config.num_iterations
+        prospective = [step for step in range(start_step + 1, final_step + 1)
+                       if step % config.versioned_checkpoint_every == 0 or step == final_step]
+        for step in prospective:
+            checkpoint = Path(config.diagnostics_dir) / "checkpoints" / f"step_{step:08d}.msgpack"
+            if checkpoint.exists():
+                raise FileExistsError(f"Versioned checkpoint already exists: {checkpoint}; choose a new output directory")
 
     logger = NISLogger(config.diagnostics_dir)
     logger.save_config(asdict(config))
@@ -1042,6 +1090,36 @@ def run_netket_experiment(config: NISRunConfig):
     else:
         print("NetKet weighted-NIS backend: single-device execution")
 
+    if config.sr_damping_scan_shifts is not None:
+        if config.target_update not in {"netket_sr", "weighted_minsr"}:
+            raise ValueError("the checkpoint damping scan requires netket_sr")
+        exact_candidates = (make_exact_candidate_energy(state, hamiltonian)
+                            if config.sr_damping_scan_exact_candidates else None)
+        scan = scan_weighted_minsr_damping(
+            state,
+            hamiltonian,
+            shifts=config.sr_damping_scan_shifts,
+            heldout_pools=config.sr_damping_scan_heldout_pools,
+            chunk_size=config.sr_chunk_size,
+            proj_reg=config.sr_proj_reg,
+            energy_check_shifts=config.sr_damping_scan_energy_shifts,
+            energy_check_steps=config.sr_damping_scan_energy_steps,
+            exact_candidate_energy=exact_candidates,
+        )
+        (output_dir / "sr_damping_scan.json").write_text(
+            json.dumps(scan, indent=2)
+        )
+        for result in scan["Results"]:
+            print(
+                "Damping = "
+                f"{result['RequestedDiagShift']:.3e} "
+                f"held-out tangent risk = {result['HeldoutTangentRiskMean']:.6g} "
+                f"(ratio to zero direction = "
+                f"{result['HeldoutTangentRiskRatioMean']:.6g})"
+            )
+        print("Saved checkpoint diagnostic:", output_dir / "sr_damping_scan.json")
+        return scan
+
     previous_energy = None
     best_exact_target_energy = float("inf")
     for iteration in range(config.num_iterations):
@@ -1049,9 +1127,9 @@ def run_netket_experiment(config: NISRunConfig):
         # Optax transformations are functional, so retaining these references
         # is sufficient to restore the full target-update state if the paired
         # post-update energy check rejects the candidate.
-        parameters_before_update = (
-            state.parameters if config.post_update_energy_guard else None
-        )
+        check_heldout_update = (config.heldout_update_energy_check and config.heldout_diagnostics_every
+                                and (int(driver.step_count) + 1) % config.heldout_diagnostics_every == 0)
+        parameters_before_update = (state.parameters if config.post_update_energy_guard or check_heldout_update else None)
         optimizer_state_before_update = (
             driver._optimizer_state if config.post_update_energy_guard else None
         )
@@ -1067,21 +1145,43 @@ def run_netket_experiment(config: NISRunConfig):
         error_before_update = float(stats.error_of_mean)
         post_update_guard = None
         if config.post_update_energy_guard and driver.target_updated:
-            candidate_stats, candidate_batch, candidate_diagnostics, finite_candidate = (
-                state.evaluate_current_target_on_last_batch(hamiltonian)
+            candidate_stats, candidate_batch, candidate_diagnostics, finite_candidate, candidate_local_energies = (
+                state.evaluate_current_target_on_last_batch(
+                    hamiltonian, return_local_energies=True
+                )
             )
             candidate_energy = float(jnp.real(candidate_stats.mean))
             candidate_error = float(candidate_stats.error_of_mean)
             candidate_ess_fraction = float(
                 jax.device_get(candidate_diagnostics["ESSFrac"])
             )
-            paired_uncertainty = math.hypot(error_before_update, candidate_error)
+            paired_delta, paired_error = paired_weighted_energy_difference(
+                state.last_local_energies,
+                batch["weight_info"]["weights_normalized"],
+                candidate_local_energies,
+                candidate_batch["weight_info"]["weights_normalized"],
+                global_sum=state.global_sum,
+                n_samples=state.n_samples,
+            )
+            if config.post_update_uncertainty_mode == "historical":
+                before_ess = float(jax.device_get(batch["weight_info"]["ess"]))
+                after_ess = float(jax.device_get(candidate_diagnostics["ESS"]))
+                if before_ess <= 0 or after_ess <= 0:
+                    paired_uncertainty = math.inf
+                else:
+                    paired_uncertainty = math.hypot(
+                        math.sqrt(float(stats.variance) / before_ess),
+                        math.sqrt(float(candidate_stats.variance) / after_ess),
+                    )
+            else:
+                paired_uncertainty = float(jax.device_get(paired_error))
             permitted_increase = (
                 config.post_update_energy_guard_sigmas * paired_uncertainty
             )
-            energy_increase = candidate_energy - energy_before_update
+            energy_increase = float(jax.device_get(paired_delta))
             accepted = (
                 finite_candidate
+                and math.isfinite(paired_uncertainty)
                 and candidate_ess_fraction >= config.post_update_min_ess_fraction
                 and energy_increase <= permitted_increase
             )
@@ -1096,6 +1196,7 @@ def run_netket_experiment(config: NISRunConfig):
                 "post_update_candidate_ESSFrac": candidate_ess_fraction,
                 "post_update_candidate_finite": finite_candidate,
                 "post_update_accepted": accepted,
+                "post_update_uncertainty_mode": config.post_update_uncertainty_mode,
             }
             if accepted:
                 selected_stats = candidate_stats
@@ -1141,7 +1242,7 @@ def run_netket_experiment(config: NISRunConfig):
         )
         metrics.update({
             "mode": mode,
-            "iteration": iteration + 1,
+            "iteration": int(driver.step_count),
             "number_of_proposals": config.n_proposals,
             "number_of_returned_samples": config.num_samples,
             "Mean": energy,
@@ -1180,6 +1281,17 @@ def run_netket_experiment(config: NISRunConfig):
         heldout = driver.heldout_diagnostics
         if heldout:
             metrics.update({f"heldout_{key}": value for key, value in heldout.items()})
+        if check_heldout_update:
+            update_check = heldout_update_energy_change(state, hamiltonian, parameters_before_update)
+            metrics.update({f"heldout_update_{k}": v for k, v in update_check.items()})
+            update_norm = tree_norm(jax.tree_util.tree_map(lambda a, b: a - b, state.parameters, parameters_before_update))
+            metrics["parameter_update_norm"] = update_norm
+            current_solver_info = sr_info if driver.target_updated else None
+            print(f"  Held-out update: energy change = {update_check['EnergyChange']:+.5g} "
+                  f"± {update_check['PairedError']:.3g}; parameter change = {update_norm:.3g}; "
+                  f"damping = {current_solver_info.get('DiagShift') if current_solver_info else None}; "
+                  f"solver reliable = {current_solver_info.get('SolverReliable') if current_solver_info else None}; "
+                  f"tangent risk ratio = {heldout.get('SRTangentRiskRatio')}", flush=True)
 
         should_compute_exact = graph.n_nodes < 24 and config.compute_exact_diagnostics and (
             iteration == 0 or (iteration + 1) % config.exact_diagnostics_every == 0
@@ -1226,7 +1338,7 @@ def run_netket_experiment(config: NISRunConfig):
         metrics["runtime_iteration_sec"] = time.perf_counter() - iteration_start
         logger.log(metrics)
         print(
-            f"it={iteration + 1:4d} Energy = {energy:.17g} "
+            f"it={int(driver.step_count):4d} Energy = {energy:.17g} "
             f"Error = {float(selected_stats.error_of_mean):.6g} "
             f"ESS = {float(metrics['ESS']):.1f} ({float(metrics['ESS_frac']):.3f})"
         )
@@ -1237,6 +1349,13 @@ def run_netket_experiment(config: NISRunConfig):
             (output_dir / "proposal.msgpack").write_bytes(serialization.to_bytes(state.proposal_variables))
             jnp.save(output_dir / "resampled_sigma.npy", resampled)
             jnp.save(output_dir / "resample_indices.npy", indices)
+        if config.versioned_checkpoint_every and (
+            int(driver.step_count) % config.versioned_checkpoint_every == 0 or iteration + 1 == config.num_iterations
+        ):
+            if config.target_update not in {"netket_sr", "weighted_minsr"}:
+                raise ValueError("Versioned full-state checkpoints require weighted minimum stochastic reconfiguration")
+            checkpoint = output_dir / "checkpoints" / f"step_{int(driver.step_count):08d}.msgpack"
+            save_training_checkpoint(checkpoint, driver, key, compatibility)
 
     save_energy_plot(output_dir, config)
 
@@ -1252,6 +1371,7 @@ def _run_explicit_jax_experiment(config: NISRunConfig):
         hilbert.size,
         config.proposal_embed_dim,
         num_layers=config.proposal_num_layers,
+        uniform_logits_init=config.proposal_uniform_logits_init,
     )
     initial_sigma = jnp.ones((2, hilbert.size), dtype=jnp.float64)
     target_parameters = target.init(target_key, initial_sigma)["params"]

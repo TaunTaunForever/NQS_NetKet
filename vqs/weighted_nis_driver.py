@@ -33,6 +33,7 @@ class WeightedNISVMC(AbstractVariationalDriver):
         pytree_node=False, serialize=False
     )
     proposal_train_ess_floor: float = struct.field(pytree_node=False, serialize=False)
+    proposal_gradient_informed_mix: float = struct.field(pytree_node=False, serialize=False)
     always_update_target: bool = struct.field(pytree_node=False, serialize=False)
     ess_threshold: float = struct.field(pytree_node=False, serialize=False)
     proposal_update_interval: int = struct.field(pytree_node=False, serialize=False)
@@ -63,6 +64,7 @@ class WeightedNISVMC(AbstractVariationalDriver):
         proposal_train_steps: int = 1,
         proposal_train_batch_size: int | None = None,
         proposal_train_ess_floor: float = 0.0,
+        proposal_gradient_informed_mix: float = 0.0,
         always_update_target: bool = True,
         ess_threshold: float = 0.0,
         preconditioner=None,
@@ -79,6 +81,9 @@ class WeightedNISVMC(AbstractVariationalDriver):
         self.proposal_train_steps = int(proposal_train_steps)
         self.proposal_train_batch_size = proposal_train_batch_size
         self.proposal_train_ess_floor = float(proposal_train_ess_floor)
+        self.proposal_gradient_informed_mix = float(proposal_gradient_informed_mix)
+        if not 0.0 <= self.proposal_gradient_informed_mix <= 1.0:
+            raise ValueError("proposal_gradient_informed_mix must be between zero and one")
         if not 0.0 <= self.proposal_train_ess_floor <= 1.0:
             raise ValueError("proposal_train_ess_floor must be between zero and one")
         self.always_update_target = bool(always_update_target)
@@ -180,17 +185,33 @@ class WeightedNISVMC(AbstractVariationalDriver):
                 n_steps=self.proposal_train_steps,
                 batch_size=self.proposal_train_batch_size,
                 ess_floor=self.proposal_train_ess_floor,
+                gradient_informed_mix=self.proposal_gradient_informed_mix,
             )
             self._proposal_training_info = self.state.last_proposal_training_info
-        if not self._target_updated:
+        if self._target_updated:
+            gradient = self.preconditioner(self.state, gradient, self.step_count)
+        else:
+            # An ESS-gated proposal-recovery iteration must not enter SR at
+            # all. WeightedMinSR reconstructs its right-hand side directly
+            # from the retained local energies and deliberately ignores the
+            # ordinary gradient argument, so merely zeroing ``gradient``
+            # still produced (and subsequently applied) a target update.
+            # Return an exact zero update and discard any stale SR/SPRING
+            # direction before the proposal distribution changes further.
             gradient = jax.tree_util.tree_map(jnp.zeros_like, gradient)
-        gradient = self.preconditioner(self.state, gradient, self.step_count)
+            notify_skipped = getattr(
+                self.preconditioner, "notify_skipped_update", None
+            )
+            if notify_skipped is not None:
+                notify_skipped()
         self._heldout_diagnostics = {}
         if self.heldout_diagnostics_every and (
             (current_step + 1) % self.heldout_diagnostics_every == 0
         ):
-            heldout_stats, heldout_force, heldout_batch, heldout_nis = (
-                self.state.evaluate_heldout_and_grad(self._ham)
+            heldout_stats, heldout_force, heldout_batch, heldout_nis, heldout_local_energies = (
+                self.state.evaluate_heldout_and_grad(
+                    self._ham, return_local_energies=True
+                )
             )
             heldout = {
                 "Energy": float(jax.device_get(jnp.real(heldout_stats.mean))),
@@ -207,8 +228,26 @@ class WeightedNISVMC(AbstractVariationalDriver):
                 heldout["SRRelativeResidual"] = heldout_residual(
                     self.state, heldout_force, heldout_batch
                 )
+            heldout_tangent_risk = getattr(
+                self.preconditioner, "heldout_tangent_risk", None
+            )
+            if heldout_tangent_risk is not None and self._target_updated:
+                heldout.update(
+                    heldout_tangent_risk(
+                        self.state, heldout_batch, heldout_local_energies, gradient
+                    )
+                )
             self._heldout_diagnostics = heldout
         return self._loss_stats, tree_cast(gradient, self.state.parameters)
+
+    def update_parameters(self, dp):
+        """Apply an optimizer step only when the target update is enabled.
+
+        This also protects NetKet's inherited ``run`` path, which invokes
+        ``update_parameters`` independently of our manual ``advance`` loop.
+        """
+        if self._target_updated:
+            super().update_parameters(dp)
 
     def advance(self, steps: int = 1):
         """Advance manual weighted-NIS loops by one or more optimizer steps.
@@ -223,6 +262,10 @@ class WeightedNISVMC(AbstractVariationalDriver):
         for _ in range(steps):
             self.reset_step()
             self._loss_stats, self._dp = self.compute_loss_and_update()
+            # Stateful optimizers such as Adam and momentum can apply a
+            # nonzero update even when their input gradient is zero. A gated
+            # iteration must preserve both target parameters and optimizer
+            # state; the driver step count still tracks proposal iterations.
             self.update_parameters(self._dp)
             self._step_count += 1
 

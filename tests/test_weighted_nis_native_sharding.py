@@ -9,6 +9,9 @@ import optax
 import pytest
 from netket.jax.sharding import gather
 
+from diagnostics.nis_metrics import paired_weighted_energy_difference, weighted_variational_statistics
+from diagnostics.sr_damping_scan import scan_weighted_minsr_damping
+from diagnostics.nis_checkpoint import save_training_checkpoint, restore_training_checkpoint
 from optim import WeightedSR
 from optim.weighted_sr import WeightedMinSR
 from optim.weighted_sr import weighted_qgt
@@ -96,6 +99,10 @@ def test_native_sharding_distributes_one_global_weighted_pool():
     sigma_global = gather(state.last_batch["sigma_prop"])
     weights_global = gather(state.last_batch["weight_info"]["weights_normalized"])
     energies_global = gather(state._last_local_energies)
+    expected_stats = weighted_variational_statistics(energies_global, weights_global)
+    assert jnp.allclose(stats.mean, expected_stats["Mean"], rtol=1e-6, atol=1e-7)
+    assert jnp.allclose(stats.variance, expected_stats["Variance"], rtol=1e-6, atol=1e-7)
+    assert jnp.allclose(stats.error_of_mean, expected_stats["ErrorOfMean"], rtol=1e-6, atol=1e-7)
     energy_global = jnp.sum(weights_global * energies_global)
     explicit_gradient = jax.tree.map(jnp.zeros_like, state.parameters)
     for start in range(0, sigma_global.shape[0], state.chunk_size):
@@ -117,6 +124,158 @@ def test_native_sharding_distributes_one_global_weighted_pool():
             jax.tree.leaves(gradient), jax.tree.leaves(explicit_gradient)
         )
     )
+
+
+def test_native_sharding_proposal_gradient_matches_global_weighted_mle():
+    operator, state = _make_sharded_state(seed=10)
+    state.expect_and_grad(operator)
+    sigma = state.last_batch["sigma_prop"]
+    weights = state.last_batch["weight_info"]["weights_normalized"]
+    loss, gradient = state._distributed_proposal_loss_and_grad(
+        state.proposal_parameters, sigma, weights
+    )
+    sigma, weights = gather(sigma), gather(weights)
+    def objective(params):
+        variables = {"params": params, **state.proposal_model_state}
+        return -jnp.sum(weights * state.sampler.proposal_wrapper.log_prob(variables, sigma))
+    expected_loss, expected_gradient = jax.value_and_grad(objective)(state.proposal_parameters)
+    assert jnp.allclose(loss, expected_loss, rtol=1e-6, atol=1e-7)
+    assert all(jnp.allclose(a, b, rtol=1e-6, atol=1e-7) for a, b in zip(
+        jax.tree.leaves(gradient), jax.tree.leaves(expected_gradient)
+    ))
+
+
+@pytest.mark.parametrize("momentum, trust_region", [(None, None), (0.35, 0.01)])
+def test_native_matrix_free_minsr_matches_gathered_dense(momentum, trust_region):
+    operator, state = _make_sharded_state(seed=2)
+    _, gradient = state.expect_and_grad(operator)
+    solver = WeightedMinSR(
+        diag_shift=0.1, maxiter=128, tol=1e-7, chunk_size=2,
+        trust_region=trust_region, learning_rate=0.02,
+        direct_solver="matrix_free", momentum=momentum,
+    )
+    previous = jax.tree.map(lambda x: jnp.full_like(x, 0.03125), state.parameters)
+    if momentum is not None:
+        solver._last_momentum_direction = previous
+    direction = solver(state, gradient)
+    sigma = gather(state.last_batch["sigma_prop"])
+    weights = gather(state.last_batch["weight_info"]["weights_normalized"])
+    energies = gather(state._last_local_energies)
+    apply = lambda params: state.model.apply({"params": params}, sigma)
+    jr = jax.jacrev(lambda params: jnp.real(apply(params)))(state.parameters)
+    ji = jax.jacrev(lambda params: jnp.imag(apply(params)))(state.parameters)
+    jacobian = jnp.concatenate([
+        (real + 1j * imag).reshape(sigma.shape[0], -1)
+        for real, imag in zip(jax.tree.leaves(jr), jax.tree.leaves(ji))
+    ], axis=1)
+    centered = jacobian - jnp.einsum("n,np->p", weights, jacobian)
+    x = (jnp.sqrt(weights)[:, None, None] * jnp.stack(
+        (jnp.real(centered), jnp.imag(centered)), axis=1
+    )).reshape(2 * sigma.shape[0], -1)
+    e = jnp.sum(weights * energies)
+    rhs_complex = 2 * jnp.sqrt(weights) * (energies - e)
+    rhs = jnp.stack((jnp.real(rhs_complex), jnp.imag(rhs_complex)), axis=1).reshape(-1)
+    damping, _ = jax.flatten_util.ravel_pytree(solver._last_damping_diagonal)
+    previous_flat, _ = jax.flatten_util.ravel_pytree(previous)
+    force = x.T @ rhs
+    if momentum is not None:
+        force += momentum * damping * previous_flat
+    expected = jnp.linalg.solve(x.T @ x + jnp.diag(damping), force)
+    if trust_region is not None:
+        metric_norm = jnp.linalg.norm(x @ expected)
+        expected *= jnp.minimum(1.0, trust_region / (0.02 * metric_norm))
+    actual, _ = jax.flatten_util.ravel_pytree(direction)
+    assert solver.last_info["CGConverged"]
+    assert jnp.allclose(actual, expected, rtol=3e-5, atol=3e-6)
+
+
+def test_native_sharding_paired_uncertainty_and_heldout_tangent_risk():
+    operator, state = _make_sharded_state(seed=21)
+    before, force = state.expect_and_grad(operator)
+    retained_batch = state.last_batch
+    candidate, candidate_batch, _, finite, candidate_local_energies = (
+        state.evaluate_current_target_on_last_batch(
+            operator, return_local_energies=True
+        )
+    )
+    assert finite
+    delta, uncertainty = paired_weighted_energy_difference(
+        state.last_local_energies,
+        retained_batch["weight_info"]["weights_normalized"],
+        candidate_local_energies,
+        candidate_batch["weight_info"]["weights_normalized"],
+        global_sum=state.global_sum,
+        n_samples=state.n_samples,
+    )
+    assert jnp.allclose(candidate.mean, before.mean)
+    assert jnp.allclose(delta, 0.0, atol=1.0e-10)
+    assert jnp.allclose(uncertainty, 0.0, atol=1.0e-10)
+
+    solver = WeightedMinSR(
+        diag_shift=0.1,
+        maxiter=32,
+        tol=1.0e-5,
+        chunk_size=2,
+        trust_region=None,
+        direct_solver="matrix_free",
+    )
+    direction = solver(state, force)
+    _, heldout_force, heldout_batch, _, heldout_local_energies = (
+        state.evaluate_heldout_and_grad(operator, return_local_energies=True)
+    )
+    risk = solver.heldout_tangent_risk(
+        state, heldout_batch, heldout_local_energies, direction
+    )
+    assert jnp.isfinite(risk["SRTangentRisk"])
+    assert jnp.isfinite(risk["SRTangentRiskRatio"])
+    residual = solver.heldout_relative_residual(state, heldout_force, heldout_batch)
+    assert residual is None or jnp.isfinite(residual)
+
+
+def test_native_sharding_scan_energy_check_restores_parameters():
+    operator, state = _make_sharded_state(seed=24)
+    before = jax.tree_util.tree_map(lambda x: x.copy(), state.parameters)
+    results = scan_weighted_minsr_damping(
+        state, operator, shifts=(0.4,), heldout_pools=1, chunk_size=2,
+        energy_check_shifts=(0.4,), energy_check_steps=(0.001,),
+    )
+    row = results["Results"][0]
+    assert row["SolverReliable"] and row["ActualDiagShift"] == 0.4
+    check = row["HeldoutPools"][0]["EnergyChecks"][0]
+    assert check["Finite"] and jnp.isfinite(check["EnergyChange"])
+    assert all(jnp.array_equal(a, b) for a, b in zip(
+        jax.tree_util.tree_leaves(before), jax.tree_util.tree_leaves(state.parameters)
+    ))
+
+
+def test_native_sharding_gradient_informed_proposal_keeps_target_weights():
+    operator, state = _make_sharded_state(seed=32)
+    state.expect_and_grad(operator)
+    before = gather(state.last_batch["weight_info"]["weights_normalized"])
+    optimizer = optax.adam(0.001)
+    _, _, loss = state.train_proposal(optimizer, optimizer.init(state.proposal_parameters),
+                                     gradient_informed_mix=0.25, ess_floor=0.05)
+    assert jnp.isfinite(loss)
+    assert jnp.array_equal(before, gather(state.last_batch["weight_info"]["weights_normalized"]))
+    assert state.last_proposal_training_info["GradientInformedMix"] == 0.25
+
+
+def test_native_sharding_full_checkpoint_resume(tmp_path):
+    def build():
+        operator, state = _make_sharded_state(seed=29)
+        return WeightedNISVMC(operator, optax.sgd(0.001), variational_state=state,
+            proposal_optimizer=optax.adam(0.001), proposal_train_steps=1,
+            preconditioner=WeightedMinSR(diag_shift=0.1, chunk_size=2, momentum=0.9, direct_solver="matrix_free"))
+    original = build()
+    original.advance(2)
+    checkpoint = tmp_path / "state.msgpack"
+    save_training_checkpoint(checkpoint, original, jax.random.PRNGKey(3), "test")
+    resumed = build()
+    restore_training_checkpoint(checkpoint, resumed, "test")
+    original.advance(1)
+    resumed.advance(1)
+    for a, b in zip(jax.tree_util.tree_leaves(original.state.parameters), jax.tree_util.tree_leaves(resumed.state.parameters)):
+        assert jnp.allclose(a, b, rtol=1e-11, atol=1e-11)
 
 
 def test_native_sharding_runs_weighted_matrix_free_sr():

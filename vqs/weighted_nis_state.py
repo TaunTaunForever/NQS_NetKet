@@ -24,6 +24,23 @@ from samplers.importance_weights import stable_log_weights, stable_log_weights_s
 from samplers.neural_importance_sampling import sample_proposals_and_metrics
 
 
+def gradient_informed_proposal_weights(weights, local_energies, mix, *, global_sum=jnp.sum):
+    """Experimental residual proxy, mixed with the target distribution.
+
+    This is not the optimal gradient proposal: it omits wavefunction score
+    norms. It changes proposal fitting only, never target importance weights.
+    """
+    if not 0.0 <= mix <= 1.0:
+        raise ValueError("gradient-informed proposal mixture must lie in [0, 1]")
+    weights = weights / global_sum(weights)
+    mean = global_sum(weights * local_energies)
+    residual = jnp.abs(local_energies - mean)
+    weighted_residual = weights * residual
+    total = global_sum(weighted_residual)
+    informed = jnp.where(total > 0, weighted_residual / jnp.maximum(total, 1e-300), weights)
+    return jax.lax.stop_gradient((1.0 - mix) * weights + mix * informed)
+
+
 def proposal_training_weights(
     weights: jax.Array,
     *,
@@ -355,13 +372,19 @@ class WeightedNISState(nk.vqs.VariationalState):
                 jnp.sum(weights * jnp.abs(local_energies - mean) ** 2), "S"
             )
             ess = 1.0 / jax.lax.psum(jnp.sum(jnp.square(weights)), "S")
-            return jnp.real(mean), jnp.imag(mean), variance, ess
+            influence_variance = jax.lax.psum(
+                jnp.sum(jnp.square(weights) * jnp.square(jnp.real(local_energies - mean))),
+                "S",
+            )
+            n = self.n_samples
+            error = jnp.sqrt(influence_variance * (n / (n - 1))) if n > 1 else jnp.nan
+            return jnp.real(mean), jnp.imag(mean), variance, ess, error
 
         self._distributed_statistics = jax.jit(
             sharding_decorator(
                 weighted_statistics,
                 sharded_args_tree=(True, True),
-                reduction_op_tree=(jax.lax.pmax,) * 4,
+                reduction_op_tree=(jax.lax.pmax,) * 5,
             )
         )
 
@@ -402,13 +425,10 @@ class WeightedNISState(nk.vqs.VariationalState):
                 total = jax.tree_util.tree_map(
                     lambda old, new: old + 2.0 * new, total, partial
                 )
-            # The target parameters are replicated and each shard only sees
-            # its local proposal configurations.  Explicitly sum the local
-            # force contributions so the weighted force is the global NIS
-            # estimate on every device.
-            return jax.tree_util.tree_map(
-                lambda leaf: jax.lax.psum(leaf, "S"), total
-            )
+            # Reverse-mode differentiation of replicated parameters already
+            # aggregates the sample-shard contributions in this sharding
+            # decorator. A second sum multiplies the force by device count.
+            return total
 
         self._distributed_target_force = jax.jit(
             sharding_decorator(
@@ -434,9 +454,10 @@ class WeightedNISState(nk.vqs.VariationalState):
             sharding_decorator(
                 proposal_loss_and_grad,
                 sharded_args_tree=(False, True, True),
-                # Both the scalar loss and the replicated parameter gradient
-                # are sums over the sharded weighted proposal pool.
-                reduction_op_tree=(jax.lax.psum, jax.lax.psum),
+                # The forward loss is local and requires a sum. Reverse-mode
+                # through replicated proposal parameters already aggregates
+                # the gradient, so summing it again multiplies by device count.
+                reduction_op_tree=(jax.lax.psum, jax.lax.pmax),
             )
         )
 
@@ -599,13 +620,13 @@ class WeightedNISState(nk.vqs.VariationalState):
             local_energies = self._distributed_local_energy(operator)(
                 self.parameters, batch["sigma_prop"], batch["logpsi_prop"]
             )
-            mean_real, mean_imag, variance, ess = self._distributed_statistics(
+            mean_real, mean_imag, variance, ess, error = self._distributed_statistics(
                 weights, local_energies
             )
             weighted_stats = {
                 "Mean": mean_real + 1j * mean_imag,
                 "Variance": variance,
-                "ErrorOfMean": jnp.sqrt(variance / ess),
+                "ErrorOfMean": error,
                 "ESS": ess,
             }
         else:
@@ -648,7 +669,7 @@ class WeightedNISState(nk.vqs.VariationalState):
         sigma = batch["sigma_prop"]
         weights = batch["weight_info"]["weights_normalized"]
         if self._uses_native_sharding:
-            energy_real, energy_imag, _, _ = self._distributed_statistics(weights, local_energies)
+            energy_real, energy_imag, _, _, _ = self._distributed_statistics(weights, local_energies)
             return self._distributed_target_force(
                 self.parameters,
                 sigma,
@@ -680,7 +701,7 @@ class WeightedNISState(nk.vqs.VariationalState):
         stats, batch, local_energies = self._evaluate(operator)
         return stats, self._target_gradient(batch, local_energies)
 
-    def evaluate_current_target_on_last_batch(self, operator):
+    def evaluate_current_target_on_last_batch(self, operator, *, return_local_energies=False):
         """Evaluate the current target on the retained proposal pool.
 
         This is intentionally read-only: it does not replace ``last_batch``
@@ -724,10 +745,12 @@ class WeightedNISState(nk.vqs.VariationalState):
             "weight_info": weight_info,
             "metrics": dict(weight_info),
         })
-        stats, _local_energies, diagnostics = self._evaluate_batch(operator, candidate_batch)
+        stats, local_energies, diagnostics = self._evaluate_batch(operator, candidate_batch)
+        if return_local_energies:
+            return stats, candidate_batch, diagnostics, finite, local_energies
         return stats, candidate_batch, diagnostics, finite
 
-    def evaluate_heldout_and_grad(self, operator):
+    def evaluate_heldout_and_grad(self, operator, *, return_local_energies=False):
         """Evaluate an independent NIS pool for non-invasive diagnostics.
 
         The returned energy, force, and pool are deliberately not assigned to
@@ -738,7 +761,10 @@ class WeightedNISState(nk.vqs.VariationalState):
         self._heldout_key, draw_key = jax.random.split(self._heldout_key)
         batch = self._draw_proposal_batch(draw_key)
         stats, local_energies, diagnostics = self._evaluate_batch(operator, batch)
-        return stats, self._target_gradient(batch, local_energies), batch, diagnostics
+        result = (stats, self._target_gradient(batch, local_energies), batch, diagnostics)
+        if return_local_energies:
+            return *result, local_energies
+        return result
 
     def expect_and_grad_weighted(self, operator):
         """Compatibility helper returning Stats, gradient, and NIS diagnostics."""
@@ -753,6 +779,7 @@ class WeightedNISState(nk.vqs.VariationalState):
         n_steps=1,
         batch_size=None,
         ess_floor: float = 0.0,
+        gradient_informed_mix: float = 0.0,
     ):
         """Fit the proposal to the weighted pool from the latest target estimate.
 
@@ -771,14 +798,23 @@ class WeightedNISState(nk.vqs.VariationalState):
         sigma = self._last_batch["sigma_prop"]
         weights = self._last_batch["weight_info"]["weights_normalized"]
         raw_ess_fraction = float(jax.device_get(self._last_diagnostics["ESSFrac"]))
+        if gradient_informed_mix:
+            weights = gradient_informed_proposal_weights(
+                weights, self._last_local_energies, gradient_informed_mix, global_sum=self.global_sum
+            )
+            fitting_ess_fraction = float(jax.device_get(1.0 / (self.n_samples * self.global_sum(weights**2))))
+        else:
+            fitting_ess_fraction = raw_ess_fraction
         weights, uniform_mixture, training_ess_fraction = proposal_training_weights(
             weights,
-            ess_fraction=raw_ess_fraction,
+            ess_fraction=fitting_ess_fraction,
             ess_floor=float(ess_floor),
             n_proposals=self.n_samples,
         )
         self._last_proposal_training_info = {
             "RawESSFraction": raw_ess_fraction,
+            "FittingESSFraction": fitting_ess_fraction,
+            "GradientInformedMix": float(gradient_informed_mix),
             "UniformMixture": uniform_mixture,
             "TrainingESSFraction": training_ess_fraction,
         }

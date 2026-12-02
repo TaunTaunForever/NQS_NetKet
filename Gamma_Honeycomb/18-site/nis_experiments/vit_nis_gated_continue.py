@@ -20,60 +20,82 @@ if str(SHARED_NIS_DIR) not in sys.path:
 from run_gamma_nis import NISRunConfig, run_experiment
 
 
-# Change SOURCE_RUN only when deliberately continuing a different completed
-# gated run. Checkpoints are parameter-only restores; optimizer and sampler
-# state begin afresh in this continuation.
-SOURCE_RUN = THIS_DIR / "results" / "nis" / "gamma_18site_gated"
-CONTINUATION_DIR = THIS_DIR / "results" / "nis" / "gamma_18site_gated_continue"
+# Start from the final target and proposal checkpoints of the completed
+# 18-site gated run. Only model parameters are restored: optimizer state,
+# stochastic-reconfiguration momentum, damping and sampler state restart.
+SOURCE_RUN = THIS_DIR / "results" / "nis" / "gamma_18site_gated_value_modulation_d24_h3_uniform_proposal"
+CONTINUATION_DIR = THIS_DIR / "results" / "nis" / "gamma_18site_gated_value_modulation_d24_h3_refine_3072"
+# Set to a versioned full-state checkpoint to resume the same settings and
+# device count. None keeps the historical parameter-only warm start.
+FULL_STATE_CHECKPOINT = None
 
 
 # -------------------- Experiment parameters: edit here --------------------
-# These model-shape settings must match the source target and proposal
-# checkpoints. Optimisation settings may be changed for a new refinement.
+# Model shapes must match both source checkpoints. The sample pool, learning
+# rate and run length below are deliberately adjusted for a short refinement.
 CONFIG = NISRunConfig(
+    # Geometry and target model
     num_sites=18,
     site_dir=str(SITE_DIR),
     variant="gated",
     execution_backend="netket",
     embed_dim=24,
-    num_heads=2,
+    num_heads=3,
     num_layers=10,
     mlp_hidden_dim=48,
     patch_size=1,
-    num_iterations=10000,
+    gated_output_head_variant="real_amplitude_phase_mlp",
+    gated_relation_value_modulation=True,
+
+    # Run length and output
+    num_iterations=1000,
     seed=0,
     diagnostics_dir=str(CONTINUATION_DIR),
-    resume_target_checkpoint=str(SOURCE_RUN / "target.msgpack"),
-    resume_proposal_checkpoint=str(SOURCE_RUN / "proposal.msgpack"),
-    n_proposals=3 * 2048,
-    num_samples=512,
-    ess_threshold=0.05,
-    always_update_target=True,
+    resume_target_checkpoint=str(SOURCE_RUN / "target.msgpack") if FULL_STATE_CHECKPOINT is None else None,
+    resume_proposal_checkpoint=str(SOURCE_RUN / "proposal.msgpack") if FULL_STATE_CHECKPOINT is None else None,
+    resume_full_checkpoint=FULL_STATE_CHECKPOINT,
+
+    # Neural importance sampling
+    n_proposals=3 * 1024,
+    num_samples=1024,
+    ess_threshold=0.10,
+    always_update_target=False,
     resample_method="systematic",
     use_multi_gpu=True,
-    proposal_embed_dim=24,
+
+    # Autoregressive proposal training
+    proposal_embed_dim=18,
     proposal_num_layers=2,
-    proposal_lr=1.0e-2,
+    proposal_lr=0.5e-2,
     proposal_train_steps=1,
     proposal_train_batch_size=1024,
+    proposal_train_ess_floor=0.0,
+
+    # Weighted minimum stochastic reconfiguration
     target_update="netket_sr",
     target_lr=1.0e-2,
-    target_lr_final=1.0e-3,
-    target_lr_decay_steps=10000,
-    sr_diag_shift=1.0e-3,
+    target_lr_final=3.0e-3,
+    target_lr_decay_steps=3000,
+    sr_diag_shift=1.0e-4,
     sr_chunk_size=2048,
     sr_trust_region=5.0e-1,
-    sr_momentum=0.0,
+    sr_momentum=0.9,
     sr_proj_reg=None,
     target_grad_batch_size=2048,
     local_energy_chunk_size=16384,
+
+    # Protect the accepted target state
     post_update_energy_guard=True,
     post_update_energy_guard_sigmas=2.0,
     post_update_min_ess_fraction=0.10,
+
+    # Validation and diagnostics
     compute_exact_ground_energy=True,
     compute_exact_diagnostics=False,
-    heldout_diagnostics_every=50,
+    heldout_diagnostics_every=250,
+    heldout_update_energy_check=True,
     checkpoint_every=10,
+    versioned_checkpoint_every=500,
 )
 # ---------------------------------------------------------------------------
 
